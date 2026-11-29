@@ -1,28 +1,29 @@
 # ADR-0007 — Kernel Virtual Address Space Layout and M1B Transition
 
-- **Status:** ACCEPTED (2026-11-29). Constrains **M1B** and all subsequent kernel virtual-memory work.
-- **Deciders:** Nikolay Nikolov Georgiev (founder) / M1B architectural gate
+- **Status:** PROPOSED (not yet accepted by maintainer; implemented as `EXPERIMENTAL` in M1B/M1C integration branch).
+- **Deciders:** Nikolay Nikolov Georgiev (founder — explicit maintainer sign-off required before transitioning to `ACCEPTED` or `LOCKED`)
 - **Depends on:** [ADR-0003](ADR-0003-toolchain-and-targets.md), [ADR-0004](ADR-0004-kernel-object-model.md), [ADR-0006](ADR-0006-physical-direct-map-scope.md), [M1](../roadmap/M1.md)
-- **Review trigger:** 5-level paging (LA57) adoption, KASLR relocation, or M3 `AddressSpace` capability integration.
+- **Review trigger:** Maintainer architectural approval of M1B/M1C; later 5-level paging (LA57) adoption, KASLR relocation, or M3 `AddressSpace` capability integration.
+
+## Decisions requiring explicit maintainer approval
+
+Per `docs/operations/ENGINEERING-POLICY.md` and Constitution §22, an engineering agent cannot grant `ACCEPTED` status to an ADR. The following choices in this proposal require founder sign-off:
+
+1. **Exact PML4 partition boundaries** (`256..384` direct map, `384..448` heap, `448..464` stacks, `464..480` explicit MMIO, `511` higher-half kernel image).
+2. **`BOOT_ABI_VERSION = 2` expansion** (`kernel_virt_base`, `KernelSegment` array, `BOOTSTRAP_IDENTITY_LIMIT = 4 GiB`, `KERNEL_BOOTSTRAP_MAX_SPAN = 2 MiB`) — allowed as `EXPERIMENTAL` pre-M3, subject to maintainer confirmation.
+3. **Direct-map exclusion of `KernelImage` and dead UEFI loader allocations**, keeping only `Usable` + `AllocatorMetadata` (`RW-`) and `AcpiReclaimable` + exact `BootInfo` pages (`R--`) in the direct map so physical-frame W^X holds globally without writable aliases.
+4. **4-level paging (`CR4.LA57 == 0`) requirement in M1**, explicitly refusing 5-level-paged firmware handoffs until an LA57 transition ADR is scheduled.
 
 ## Context
 
 M1A established physical-memory ownership and a deterministic bitmap allocator while running
 identity-mapped at `KERNEL_PHYS_BASE = 0x1000_0000` under page tables left by UEFI. M1B must
 replace those inherited tables with Malrynth-owned 4-level x86-64 page tables, move the kernel to
-the higher half (`0xFFFF_FFFF_8000_0000`), enforce strict W^X permissions across ELF `PT_LOAD`
-segments, guard kernel stacks, establish a RAM-only physical direct map per ADR-0006, and
-bootstrap the M1 kernel heap (`alloc`).
+the higher half (`0xFFFF_FFFF_8000_0000`), enforce strict **physical-page** W^X permissions across
+all virtual aliases, guard kernel stacks, establish a RAM-only physical direct map per ADR-0006,
+and bootstrap the M1 kernel heap (`alloc`).
 
-Three deferred questions from M1 and ADR-0003/ADR-0006 must be settled before writing page-table
-code:
-
-1. **Exact higher-half virtual address space layout.**
-2. **Eager vs. lazy construction of the RAM-only direct map** (deferred by ADR-0006).
-3. **Whether `-C code-model=kernel` requires a custom target JSON and nightly `-Z build-std`**
-   (review trigger in ADR-0003).
-
-## Decision
+## Proposed Decision
 
 ### 1. x86-64 4-level canonical virtual address space layout
 
@@ -34,79 +35,59 @@ user `AddressSpace` objects (ADR-0004) and remains **unmapped** in M1 kernel-onl
 |---|---|---|---|
 | **User Address Space** | `0x0000_0000_0000_0000 ..= 0x0000_7FFF_FFFF_FFFF` | `0..=255` | Per-`AddressSpace` user mappings (unmapped in M1). |
 | **Non-canonical Hole** | `0x0000_8000_0000_0000 ..= 0xFFFF_7FFF_FFFF_FFFF` | — | Hardware-enforced non-canonical gap. |
-| **Physical RAM Direct Map** | `0xFFFF_8000_0000_0000 .. 0xFFFF_C000_0000_0000` | `256..384` (64 TiB) | **RAM-only** (`RW-`, `NX`). Covers only positively classified WB-safe RAM per ADR-0006. |
+| **Physical RAM Direct Map** | `0xFFFF_8000_0000_0000 .. 0xFFFF_C000_0000_0000` | `256..384` (64 TiB) | **RAM-only** (`NX`, WB). `Usable`/`AllocatorMetadata` mapped `RW-`; `AcpiReclaimable` + exact `BootInfo` pages mapped `R--`; `KernelImage` excluded. |
 | **Kernel Heap (`alloc`)** | `0xFFFF_C000_0000_0000 .. 0xFFFF_E000_0000_0000` | `384..448` (32 TiB) | Dynamic kernel heap (`RW-`, `NX`), bounded by unmapped guard pages. |
-| **Guarded Kernel Stacks** | `0xFFFF_E000_0000_0000 .. 0xFFFF_E800_0000_0000` | `448..464` (8 TiB) | Per-CPU / boot kernel stacks (`RW-`, `NX`) with unmapped guard page(s) below and above each stack. |
+| **Guarded Kernel Stacks** | `0xFFFF_E000_0000_0000 .. 0xFFFF_E800_0000_0000` | `448..464` (8 TiB) | Per-CPU / boot / IST exception stacks (`RW-`, `NX`) with unmapped guard pages below and above each stack. |
 | **Explicit MMIO Window** | `0xFFFF_E800_0000_0000 .. 0xFFFF_F000_0000_0000` | `464..480` (8 TiB) | Deliberate device/framebuffer MMIO mappings (`RW-`, `NX`, explicit cache attributes), disjoint from the RAM direct map. |
-| **Reserved Kernel Space** | `0xFFFF_F000_0000_0000 .. 0xFFFF_FFFF_8000_0000` | `480..511` | Reserved for future per-CPU areas, recursive/metadata slots, or kernel VM expansion. |
+| **Reserved Kernel Space** | `0xFFFF_F000_0000_0000 .. 0xFFFF_FFFF_8000_0000` | `480..511` | Reserved for future per-CPU areas or kernel VM expansion. |
 | **Higher-Half Kernel Image** | `0xFFFF_FFFF_8000_0000 .. 0xFFFF_FFFF_FFFF_FFFF` | `511` (top 2 GiB) | Static `ET_EXEC` kernel ELF `PT_LOAD` segments mapped strictly W^X (`R-X`, `R--`, `RW-` with `NX`). |
 
-### 2. Eager RAM-only direct map construction (ADR-0006)
+### 2. Strict physical-page W^X and RAM-only direct map construction (ADR-0006)
 
-M1B constructs the physical direct map **eagerly** during early page-table initialization over the
-M1A canonical ownership table (`CanonicalRegion` slice), mapping **only** regions whose
-`OwnershipKind` represents ordinary write-back RAM:
+Checking individual PTE `W` and `NX` bits is insufficient if an executable `.text` or read-only
+`.rodata` physical frame also appears as `RW-` in the direct map. Therefore:
 
-- **Included (WB, `RW-`, `NX`):** `Usable`, `KernelImage`, `BootInfo`, `AcpiReclaimable`,
-  `AllocatorMetadata`.
-- **Excluded (left unmapped):** `Reserved`, gaps/holes, `UefiRuntime`, `Framebuffer`.
+- **Included as `ReadWrite` (`RW-`, `NX`, WB):** `Usable`, `AllocatorMetadata`.
+- **Included as `ReadOnly` (`R--`, `NX`, WB):** `AcpiReclaimable`, plus the explicitly validated
+  `BootInfo` handoff struct page(s).
+- **Excluded (left unmapped in direct map):** `KernelImage` (mapped solely in `KERNEL_IMAGE_BASE`,
+  with temporary `.boot`/`.boot.bss` unmapped completely after `CR3` switches), dead UEFI loader
+  `BootInfo` allocations, `Reserved`, gaps/holes, `UefiRuntime`, and `Framebuffer`.
 
-Where a contiguous included RAM range is 2 MiB-aligned and >= 2 MiB, M1B may use 2 MiB huge pages
-to minimize page-table frame consumption while preserving 4 KiB granularity at boundaries. Because
-unmapped gaps are never mapped, `phys -> direct_virt` is a fallible lookup against the active RAM
-direct-map descriptors, never an unchecked constant offset across all physical addresses.
-
-The validated GOP framebuffer (when present) is mapped separately into the **Explicit MMIO Window**
-(`0xFFFF_E800_0000_0000+`, `RW-`, `NX`, write-combining or uncacheable-safe attributes), strictly
-disjoint from the RAM direct map so no physical page ever has aliased cache attributes.
+Adjacent direct-map regions coalesce **only when their `MappingPermissions` match identically**,
+preventing 2 MiB huge pages from crossing `ReadOnly` / `ReadWrite` boundaries. Before activating
+`CR3`, `AddressSpace::audit_invariants_with_scratch` walks the full 4-level hierarchy to enforce
+`MAXPHYADDR` bounds, hierarchical effective permissions, and pairwise cross-alias consistency across
+every mapped physical frame.
 
 ### 3. Toolchain: stay on pinned stable Rust 1.97.1 (`x86_64-unknown-none`)
 
-Empirical verification on `rustc 1.97.1` confirmed that the built-in `x86_64-unknown-none` target
-natively supports `-C code-model=kernel -C relocation-model=static` and links both `core` and
-`alloc` into a static `ET_EXEC` ELF at `0xFFFF_FFFF_8000_0000` without nightly Rust or a custom
-target JSON. Therefore:
+Empirical verification on `rustc 1.97.1` confirmed that `x86_64-unknown-none` natively supports
+`-C code-model=kernel -C relocation-model=static` and links both `core` and `alloc` into a static
+`ET_EXEC` ELF at `0xFFFF_FFFF_8000_0000` without nightly Rust or a custom target JSON. Both
+`tools/lib.sh` and `tools/windows/malrynth_tooling/config.py` mirror `-C code-model=kernel`.
 
-- **No custom target JSON or nightly compiler is introduced.**
-- ADR-0003's pinned `1.97.1` stability guarantee remains intact.
-- Both `tools/lib.sh` (`KERNEL_RUSTFLAGS`) and `tools/windows/malrynth_tooling/config.py`
-  (`kernel_flags_list`) are updated together with `-C code-model=kernel` when the kernel linker
-  script moves to `0xFFFF_FFFF_8000_0000`.
+### 4. Explicit pre-`CR3` firmware and trampoline contract
 
-### 4. Boot handoff and page-table ownership boundary
-
-`malboot` remains free of x86-64 page-table construction code:
-
-1. `core/kernel/kernel.ld` links a small `.boot` physical entry stub at `KERNEL_PHYS_BASE`
-   (`0x1000_0000`, `AT(0x1000_0000)`) and links the main kernel segments at virtual addresses
-   starting at `KERNEL_VIRT_BASE` (`0xFFFF_FFFF_8000_0000`) with physical load addresses (`AT(...)`)
-   starting immediately above the boot stub.
-2. `malboot` loads `PT_LOAD` segments to their physical `p_paddr` addresses, records up to
-   `MAX_KERNEL_SEGMENTS = 16` `KernelSegment` descriptors (`virt_addr`, `phys_addr`, `mem_size`,
-   `flags`) in `BootInfo` (`BOOT_ABI_VERSION` bumped from `1` to `2`), and enters the physical
-   `.boot` trampoline.
-3. The kernel's `.boot` trampoline enables `IA32_EFER.NXE` (bit 11) and `CR0.WP` (bit 16), installs
-   a minimal 4-level bootstrap page table from `.bss.boot` mapping the boot stub + `BootInfo` +
-   higher-half kernel, switches `CR3`, and jumps into higher-half `kernel_main`.
-4. Higher-half `kernel_main` runs M1A physical-memory ownership, then allocates fresh page-table
-   frames from the M1A `BitmapAllocator`, builds the authoritative Malrynth-owned 4-level page
-   tables (W^X segments, guarded kernel stack, RAM-only direct map, kernel heap, MMIO
-   framebuffer), switches `CR3`, switches `RSP` onto the guarded kernel stack, and retires the
-   bootstrap tables.
-
-## Alternatives considered
-
-- **Build initial higher-half page tables inside `malboot`.** Rejected: couples UEFI boot code to
-  x86-64 paging structures and duplicates page-table logic across loader and kernel.
-- **Custom target JSON + nightly `-Z build-std`.** Rejected: empirically unnecessary on Rust
-  `1.97.1` and would violate ADR-0003's stability policy without cause.
-- **Blanket physical direct map.** Rejected per ADR-0006.
+1. Before `ExitBootServices`, `malboot` verifies `CR4.LA57 == 0` (4-level paging), `CPUID` `NX`
+   support, kernel physical extent `< BOOTSTRAP_IDENTITY_LIMIT` (`4 GiB`), higher-half segment span
+   `<= 2 MiB`, segment page-offset congruence, and `< 4 GiB` placement of `BootInfo` and
+   `MemoryRegion[]`.
+2. `.text.boot` re-verifies `CR4.LA57 == 0` and `CPUID` `NX`, installs minimal 4-level bootstrap
+   page tables (`0..4 GiB` identity + `KERNEL_VIRT_BASE..+2 MiB`), enables `IA32_EFER.NXE` and
+   `CR0.WP`, loads `CR3`, and **immediately switches `RSP` onto a Malrynth-owned 32 KiB `.bss.boot`
+   bootstrap stack below 4 GiB** so firmware stacks placed above 4 GiB on `>= 4 GiB` RAM machines
+   never fault.
+3. `memory_boot::initialize` constrains `AllocatorMetadata` (`select_metadata_range_below`) and all
+   pre-`CR3` page-table/stack/heap frame allocations (`allocate_below`) strictly below `4 GiB`
+   while `IdentityTableMemory` is active, queries `MAXPHYADDR` via `CPUID.80000008H`, audits cross-
+   alias permissions, clears `CR4.PGE` to flush stale global TLBs, switches `CR3` and `RSP` to the
+   guarded higher-half stack, and retires `.boot`/`.boot.bss` completely.
 
 ## Consequences
 
-- **Positive:** Kernel runs in the higher half with strict W^X, NX, stack guard pages, RAM-only
-  direct map, and `alloc` support while keeping `malboot` pure UEFI/ELF and Rust `1.97.1` stable.
-- **Neutral:** `BOOT_ABI_VERSION` increments to `2` (`EXPERIMENTAL` per `malrynth-abi`, allowed
-  until M3).
-- **Negative:** A future KASLR stage will require PIE/relocation support in `malboot` and dynamic
-  kernel-base placement; that trigger is recorded above.
+- **Positive:** Strict physical-frame W^X and read-only enforcement across all virtual aliases; safe
+  on `>= 4 GiB` RAM hosts where UEFI places its boot stack above 4 GiB; `MAXPHYADDR`-safe on real
+  silicon (e.g., 39-bit Haswell).
+- **Neutral:** `BOOT_ABI_VERSION = 2` (`EXPERIMENTAL` pre-M3).
+- **Negative:** Requires future ADR work for 5-level paging (`LA57`) and PIE/KASLR relocation.

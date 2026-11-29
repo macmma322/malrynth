@@ -35,6 +35,21 @@ pub const BOOT_ABI_VERSION: u32 = 2;
 /// Physical base address at which `malboot` places the kernel's physical image span.
 pub const KERNEL_PHYS_BASE: u64 = 0x0000_0000_1000_0000;
 
+/// Exclusive physical-address ceiling (`4 GiB`) covered by the kernel `.text.boot`
+/// bootstrap identity map before Malrynth-owned 4-level page tables take over.
+///
+/// Pre-`CR3` handoff contract:
+/// 1. The loaded kernel physical span `[kernel_phys_base, kernel_phys_base + kernel_size)`
+///    must lie strictly below [`BOOTSTRAP_IDENTITY_LIMIT`].
+/// 2. `BootInfo` and its `MemoryRegion` array must lie strictly below [`BOOTSTRAP_IDENTITY_LIMIT`].
+/// 3. The CPU must enter in 64-bit 4-level paging (`CR4.LA57 == 0`) with `CPUID.80000001H:EDX.NX`
+///    supported; `.text.boot` installs its own dedicated bootstrap stack below 4 GiB so firmware
+///    stack placement above 4 GiB on high-RAM machines never faults.
+pub const BOOTSTRAP_IDENTITY_LIMIT: u64 = 0x0000_0001_0000_0000;
+
+/// Maximum virtual span (`2 MiB`) mapped by the `.text.boot` higher-half bootstrap table.
+pub const KERNEL_BOOTSTRAP_MAX_SPAN: u64 = 2 * 1024 * 1024;
+
 /// Canonical higher-half virtual base address of the Malrynth kernel (ADR-0007).
 pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 

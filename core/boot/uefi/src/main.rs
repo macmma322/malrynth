@@ -38,8 +38,9 @@ use malboot::{
     MEMORY_MAP_HEADROOM, MemoryMapError, RawMemoryRegion, memory_map_fits, normalise_memory_regions,
 };
 use malrynth_abi::{
-    BOOT_ABI_VERSION, BOOT_MAGIC, BootInfo, Framebuffer, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE,
-    KernelEntry, KernelSegment, MAX_KERNEL_SEGMENTS, MemoryKind, MemoryRegion, PixelFormat,
+    BOOT_ABI_VERSION, BOOT_MAGIC, BOOTSTRAP_IDENTITY_LIMIT, BootInfo, Framebuffer,
+    KERNEL_BOOTSTRAP_MAX_SPAN, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, KernelEntry, KernelSegment,
+    MAX_KERNEL_SEGMENTS, MemoryKind, MemoryRegion, PixelFormat,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
@@ -83,6 +84,9 @@ fn main() -> Status {
 
 /// Loads and enters the kernel. Returns only on failure.
 fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
+    // ---- 0. Verify CPU paging prerequisites before ExitBootServices ---------------
+    verify_cpu_paging_contract()?;
+
     // ---- 1. Read the kernel image from the ESP ------------------------------------
     let kernel_bytes = read_kernel_image()?;
     uefi::println!("malboot: kernel.elf loaded, {} bytes", kernel_bytes.len());
@@ -114,6 +118,27 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
              loader and kernel disagree"
         );
         return Err(Status::LOAD_ERROR);
+    }
+    if high > BOOTSTRAP_IDENTITY_LIMIT {
+        uefi::println!(
+            "malboot: kernel physical end {high:#x} exceeds bootstrap 4 GiB limit {BOOTSTRAP_IDENTITY_LIMIT:#x}"
+        );
+        return Err(Status::LOAD_ERROR);
+    }
+    for seg in segments {
+        if seg.mem_size > 0 && seg.vaddr >= KERNEL_VIRT_BASE {
+            let v_end = seg
+                .vaddr
+                .checked_add(seg.mem_size)
+                .ok_or(Status::LOAD_ERROR)?;
+            if v_end > KERNEL_VIRT_BASE + KERNEL_BOOTSTRAP_MAX_SPAN {
+                uefi::println!(
+                    "malboot: higher-half segment {:#x}..{v_end:#x} exceeds 2 MiB bootstrap window",
+                    seg.vaddr
+                );
+                return Err(Status::LOAD_ERROR);
+            }
+        }
     }
     let entry_phys = elf::entry_phys_address(segments, image.entry).map_err(|e| {
         uefi::println!("malboot: invalid entry point {:#x}: {e:?}", image.entry);
@@ -390,6 +415,56 @@ fn discover_framebuffer() -> Option<Framebuffer> {
         stride_px: mode.stride() as u32,
         format,
     })
+}
+
+fn cpuid_leaf(leaf: u32) -> (u32, u32, u32, u32) {
+    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+    // SAFETY: `cpuid` is deterministic CPU identification; `rbx` is preserved via `r9`
+    // because LLVM reserves `rbx` across inline assembly on x86-64.
+    unsafe {
+        core::arch::asm!(
+            "mov r9, rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "mov rbx, r9",
+            inout("eax") leaf => eax,
+            ebx_out = out(reg) ebx,
+            inout("ecx") 0u32 => ecx,
+            out("edx") edx,
+            out("r9") _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (eax, ebx, ecx, edx)
+}
+
+/// Verifies that the CPU supports NX (`IA32_EFER.NXE`) and is currently in 4-level paging
+/// (`CR4.LA57 == 0`) rather than 5-level paging before `ExitBootServices`, while a refusal
+/// can still be printed cleanly to the UEFI console.
+fn verify_cpu_paging_contract() -> Result<(), Status> {
+    let cr4: u64;
+    // SAFETY: reading `CR4` at CPL 0 has no side effects.
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    }
+    if (cr4 & (1 << 12)) != 0 {
+        uefi::println!(
+            "malboot: firmware entered in 5-level paging (CR4.LA57=1); M1B requires 4-level paging"
+        );
+        return Err(Status::UNSUPPORTED);
+    }
+
+    let (max_ext, _, _, _) = cpuid_leaf(0x8000_0000);
+    if max_ext < 0x8000_0001 {
+        uefi::println!("malboot: CPU lacks extended CPUID leaf 0x80000001 required for NX check");
+        return Err(Status::UNSUPPORTED);
+    }
+    let (_, _, _, ext_edx) = cpuid_leaf(0x8000_0001);
+    if (ext_edx & (1 << 20)) == 0 {
+        uefi::println!("malboot: CPU lacks NX (Execute-Disable) capability required by M1B W^X");
+        return Err(Status::UNSUPPORTED);
+    }
+    Ok(())
 }
 
 /// Locates the ACPI 2.0+ RSDP in the UEFI configuration table.

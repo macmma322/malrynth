@@ -2,15 +2,21 @@
 //!
 //! This module is one of the narrow, audited boundaries where `unsafe` is permitted by
 //! [`docs/security/UNSAFE-RUST-POLICY.md`]. Everything here wraps raw CPU instructions,
-//! control registers, or the early boot transition.
+//! control registers, CPUID queries, or the early boot transition.
 
 use core::arch::{asm, global_asm};
 
-// Physical entry stub (`.text.boot`) + 9-page bootstrap table arena (`.bss.boot`).
-// Entered under UEFI's identity map at KERNEL_PHYS_BASE (`0x1000_0000`) with `rdi = boot_info_phys`.
-// Builds minimal 4-level bootstrap page tables (0..4 GiB identity via 2 MiB pages, and
-// 0xFFFF_FFFF_8000_0000..+2 MiB -> `__kernel_phys_base` via 4 KiB pages), enables NXE + WP,
-// loads CR3, and jumps to higher-half `kernel_main(boot_info_phys)`.
+// Physical entry stub (`.text.boot`) + 9-page bootstrap table arena + 32 KiB dedicated
+// bootstrap stack (`.bss.boot`).
+//
+// Pre-CR3 guarantees enforced here rather than assumed from firmware:
+// 1. Verifies 4-level paging (`CR4.LA57 == 0`) and `CPUID.80000001H:EDX.NX == 1` before
+//    writing `IA32_EFER` or `CR3` (halting deterministically if violated).
+// 2. Builds minimal 4-level bootstrap page tables (`0..4 GiB` identity via 2 MiB pages, and
+//    `0xFFFF_FFFF_8000_0000..+2 MiB` -> `__kernel_phys_base` via 4 KiB pages).
+// 3. Switches `RSP` onto a Malrynth-owned 32 KiB `.bss.boot` stack below 4 GiB immediately
+//    after loading `CR3`, so firmware stacks placed above 4 GiB on >= 4 GiB RAM machines never
+//    page-fault on entry to `kernel_main`.
 global_asm!(
     r#"
     .section .text.boot, "ax", @progbits
@@ -20,9 +26,24 @@ _start:
     cld
     mov r12, rdi
 
-    /* Zero the 9 bootstrap page-table pages (36864 bytes = 4608 qwords). */
-    lea rdi, [rip + __boot_pml4]
-    mov ecx, 4608
+    /* Refuse 5-level paging (CR4.LA57, bit 12) before installing a 4-level PML4. */
+    mov rax, cr4
+    test rax, (1 << 12)
+    jnz .Lboot_cpu_unsupported
+
+    /* Verify CPUID extended leaf >= 0x80000001 and NX support (EDX bit 20). */
+    mov eax, 0x80000000
+    cpuid
+    cmp eax, 0x80000001
+    jb .Lboot_cpu_unsupported
+    mov eax, 0x80000001
+    cpuid
+    test edx, (1 << 20)
+    jz .Lboot_cpu_unsupported
+
+    /* Zero the 16 bootstrap stack pages + 9 bootstrap page-table pages (25 * 4096 = 12800 qwords). */
+    lea rdi, [rip + __boot_stack_bottom]
+    mov ecx, 12800
     xor eax, eax
     rep stosq
 
@@ -91,15 +112,31 @@ _start:
     or rax, (1 << 16)
     mov cr0, rax
 
-    /* Activate bootstrap page tables and jump to higher-half kernel_main(boot_info_phys). */
+    /* Activate bootstrap page tables and immediately switch onto the owned <4 GiB bootstrap
+     * stack with SysV AMD64 entry alignment ((RSP + 8) % 16 == 0) and null frame terminator. */
     lea rax, [rip + __boot_pml4]
     mov cr3, rax
+
+    lea rsp, [rip + __boot_stack_top]
+    sub rsp, 8
+    mov qword ptr [rsp], 0
+    xor rbp, rbp
 
     mov rdi, r12
     movabs rax, offset kernel_main
     jmp rax
 
+.Lboot_cpu_unsupported:
+    cli
+4:
+    hlt
+    jmp 4b
+
     .section .bss.boot, "aw", @nobits
+    .balign 4096
+__boot_stack_bottom:
+    .skip 4096 * 16
+__boot_stack_top:
     .balign 4096
 __boot_pml4:
     .skip 4096
@@ -115,6 +152,121 @@ __boot_pt_high:
     .skip 4096
     "#
 );
+
+/// Hardware CPU identification and paging capability snapshot queried via `CPUID`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CpuPagingInfo {
+    /// Physical address width in bits (`32..=52`), from `CPUID.80000008H:EAX[7:0]`.
+    pub max_phys_bits: u8,
+    /// Virtual address width in bits (`48` or `57`), from `CPUID.80000008H:EAX[15:8]`.
+    pub max_virt_bits: u8,
+    /// Whether `CPUID.80000001H:EDX.NX` (bit 20) is advertised.
+    pub nx_supported: bool,
+    /// Whether `CPUID.80000001H:EDX.Page1GB` (bit 26) is advertised.
+    pub gib_pages_supported: bool,
+    /// 12-byte ASCII vendor string (`GenuineIntel`, `AuthenticAMD`, etc.).
+    pub vendor: [u8; 12],
+    /// Null-padded 48-byte processor brand string if extended leaves `0x80000002..=4` exist.
+    pub brand: [u8; 48],
+}
+
+impl CpuPagingInfo {
+    /// Returns the vendor identifier as an ASCII `&str` if valid UTF-8.
+    #[must_use]
+    pub fn vendor_str(&self) -> &str {
+        core::str::from_utf8(&self.vendor).unwrap_or("unknown")
+    }
+
+    /// Returns the trimmed processor brand string, or empty if unavailable.
+    #[must_use]
+    pub fn brand_str(&self) -> &str {
+        let len = self
+            .brand
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.brand.len());
+        core::str::from_utf8(&self.brand[..len])
+            .unwrap_or("")
+            .trim()
+    }
+}
+
+/// Executes `CPUID` with `eax = leaf` and `ecx = subleaf`, preserving `rbx`.
+#[must_use]
+pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
+    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
+    // SAFETY: `cpuid` is unprivileged and side-effect free; `rbx` is saved/restored in `r9`.
+    unsafe {
+        asm!(
+            "mov r9, rbx",
+            "cpuid",
+            "mov {ebx_out:e}, ebx",
+            "mov rbx, r9",
+            inout("eax") leaf => eax,
+            ebx_out = out(reg) ebx,
+            inout("ecx") subleaf => ecx,
+            out("edx") edx,
+            out("r9") _,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (eax, ebx, ecx, edx)
+}
+
+/// Queries CPU vendor, brand, `MAXPHYADDR`, and paging feature support via `CPUID`.
+#[must_use]
+pub fn query_cpu_paging_info() -> CpuPagingInfo {
+    let (_, ebx, ecx, edx) = cpuid(0, 0);
+    let mut vendor = [0u8; 12];
+    vendor[0..4].copy_from_slice(&ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&edx.to_le_bytes());
+    vendor[8..12].copy_from_slice(&ecx.to_le_bytes());
+
+    let (max_ext, _, _, _) = cpuid(0x8000_0000, 0);
+    let mut nx_supported = false;
+    let mut gib_pages_supported = false;
+    if max_ext >= 0x8000_0001 {
+        let (_, _, _, ext_edx) = cpuid(0x8000_0001, 0);
+        nx_supported = (ext_edx & (1 << 20)) != 0;
+        gib_pages_supported = (ext_edx & (1 << 26)) != 0;
+    }
+
+    let mut brand = [0u8; 48];
+    if max_ext >= 0x8000_0004 {
+        for (idx, leaf) in (0x8000_0002..=0x8000_0004).enumerate() {
+            let (a, b, c, d) = cpuid(leaf, 0);
+            let base = idx * 16;
+            brand[base..base + 4].copy_from_slice(&a.to_le_bytes());
+            brand[base + 4..base + 8].copy_from_slice(&b.to_le_bytes());
+            brand[base + 8..base + 12].copy_from_slice(&c.to_le_bytes());
+            brand[base + 12..base + 16].copy_from_slice(&d.to_le_bytes());
+        }
+    }
+
+    // Per Intel SDM Vol. 3A §4.1.4, if CPUID.80000008H is absent, MAXPHYADDR defaults to 36
+    // (or 40 when PAE/IA-32e is active; clamping to 36..=52 fails conservatively).
+    let (mut max_phys_bits, mut max_virt_bits) = (36u8, 48u8);
+    if max_ext >= 0x8000_0008 {
+        let (addr_eax, _, _, _) = cpuid(0x8000_0008, 0);
+        let phys = (addr_eax & 0xFF) as u8;
+        let virt = ((addr_eax >> 8) & 0xFF) as u8;
+        if (32..=52).contains(&phys) {
+            max_phys_bits = phys;
+        }
+        if (48..=57).contains(&virt) {
+            max_virt_bits = virt;
+        }
+    }
+
+    CpuPagingInfo {
+        max_phys_bits,
+        max_virt_bits,
+        nx_supported,
+        gib_pages_supported,
+        vendor,
+        brand,
+    }
+}
 
 /// Writes a byte to an x86 I/O port.
 ///
@@ -159,9 +311,10 @@ pub unsafe fn inb(port: u16) -> u8 {
     value
 }
 
-/// Atomically activates a new 4-level page-table root (`CR3`), switches `RSP` to a
-/// 16-byte-aligned guarded kernel stack top, clears `RBP` as the root frame terminator, and
-/// jumps to `entry(arg)` without accessing the prior stack between changing `CR3` and `RSP`.
+/// Atomically activates a new 4-level page-table root (`CR3`), flushes any inherited global
+/// TLB entries (`CR4.PGE`), switches `RSP` to a 16-byte-aligned guarded kernel stack top,
+/// clears `RBP` as the root frame terminator, and jumps to `entry(arg)` without accessing the
+/// prior stack between changing `CR3` and `RSP`.
 ///
 /// # Safety
 ///
@@ -176,11 +329,14 @@ pub unsafe fn activate_and_switch_stack(
     entry: unsafe extern "sysv64" fn(u64) -> !,
     arg: u64,
 ) -> ! {
-    // SAFETY: switching `CR3` before any stack write ensures zero accesses to the unmapped
-    // lower-half UEFI stack; subtracting 8 from `stack_top` and writing a null return
-    // address operates solely on the newly mapped guarded higher-half stack.
+    // SAFETY: clearing `CR4.PGE` (bit 7) before reloading `CR3` guarantees no stale global TLB
+    // translations from UEFI survive; switching `CR3` before writing the null return sentinel
+    // onto `stack_top - 8` touches only the newly mapped guarded higher-half stack.
     unsafe {
         asm!(
+            "mov rax, cr4",
+            "btr rax, 7",
+            "mov cr4, rax",
             "mov cr3, rdi",
             "sub rsi, 8",
             "mov qword ptr [rsi], 0",
@@ -197,7 +353,19 @@ pub unsafe fn activate_and_switch_stack(
     }
 }
 
-/// Reads the current `CR3` register value.
+/// Reads the current `CR0` control register value.
+#[inline]
+#[must_use]
+pub fn read_cr0() -> u64 {
+    let value: u64;
+    // SAFETY: reading CR0 at CPL 0 has no side effects.
+    unsafe {
+        asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Reads the current `CR3` page-table root register value.
 #[inline]
 #[must_use]
 pub fn read_cr3() -> u64 {
@@ -207,6 +375,57 @@ pub fn read_cr3() -> u64 {
         asm!("mov {}, cr3", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
+}
+
+/// Reads the current `CR4` control register value.
+#[inline]
+#[must_use]
+pub fn read_cr4() -> u64 {
+    let value: u64;
+    // SAFETY: reading CR4 at CPL 0 has no side effects.
+    unsafe {
+        asm!("mov {}, cr4", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Reads the `IA32_EFER` MSR (`0xC000_0080`).
+#[inline]
+#[must_use]
+pub fn read_efer() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: `IA32_EFER` is architectural on all x86-64 CPUs in long mode at CPL 0.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") 0xC000_0080u32,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Invalidates TLB entries for the single page containing `virt_addr`.
+#[inline]
+pub fn invlpg(virt_addr: u64) {
+    // SAFETY: `invlpg` is valid for any virtual address operand at CPL 0 and only flushes
+    // cached address translations without mutating architectural memory state.
+    unsafe {
+        asm!("invlpg [{}]", in(reg) virt_addr, options(nostack, preserves_flags));
+    }
+}
+
+/// Flushes all non-global TLB entries on the current CPU by reloading `CR3`.
+#[inline]
+pub fn flush_tlb_all() {
+    // SAFETY: writing back the active `CR3` value preserves the current address space while
+    // invalidating cached TLB translations on this CPU.
+    unsafe {
+        let cr3 = read_cr3();
+        asm!("mov cr3, {}", in(reg) cr3, options(nostack, preserves_flags));
+    }
 }
 
 /// Disables maskable interrupts on the current CPU.

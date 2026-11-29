@@ -23,6 +23,10 @@ pub enum ElfError {
     NoLoadableSegments,
     /// A `PT_LOAD` segment requested simultaneous write and execute permissions (W^X violation).
     WritableExecutableSegment,
+    /// Virtual and physical addresses do not share the same 4 KiB intra-page offset.
+    MisalignedSegmentOffset,
+    /// Two segments share a 4 KiB physical or virtual page with incompatible permissions.
+    ConflictingSegmentPage,
     /// The ELF entry virtual address is not covered by any `PT_LOAD` segment.
     EntryNotMapped,
 }
@@ -118,6 +122,9 @@ impl<'a> ElfImage<'a> {
             if (flags & PF_W) != 0 && (flags & PF_X) != 0 {
                 return Err(ElfError::WritableExecutableSegment);
             }
+            if mem_size > 0 && (vaddr & 0xFFF) != (paddr & 0xFFF) {
+                return Err(ElfError::MisalignedSegmentOffset);
+            }
             if file_size > mem_size {
                 return Err(ElfError::BadSegmentSize);
             }
@@ -132,6 +139,30 @@ impl<'a> ElfImage<'a> {
             }
             if count >= out.len() {
                 return Err(ElfError::BadSegmentSize);
+            }
+
+            let perm_key = flags & (PF_W | PF_X);
+            if mem_size > 0 {
+                let p_first = paddr & !0xFFF;
+                let p_last = (paddr + mem_size - 1) & !0xFFF;
+                let v_first = vaddr & !0xFFF;
+                let v_last = (vaddr + mem_size - 1) & !0xFFF;
+                for prev in &out[..count] {
+                    if prev.mem_size == 0 {
+                        continue;
+                    }
+                    let prev_perm = prev.flags & (PF_W | PF_X);
+                    let prev_p_first = prev.paddr & !0xFFF;
+                    let prev_p_last = (prev.paddr + prev.mem_size - 1) & !0xFFF;
+                    if p_first <= prev_p_last && prev_p_first <= p_last && perm_key != prev_perm {
+                        return Err(ElfError::ConflictingSegmentPage);
+                    }
+                    let prev_v_first = prev.vaddr & !0xFFF;
+                    let prev_v_last = (prev.vaddr + prev.mem_size - 1) & !0xFFF;
+                    if v_first <= prev_v_last && prev_v_first <= v_last && perm_key != prev_perm {
+                        return Err(ElfError::ConflictingSegmentPage);
+                    }
+                }
             }
 
             out[count] = LoadSegment {

@@ -63,10 +63,12 @@ Memory corruption or logic error yielding ring-0 execution. *Mitigations:* safe 
 default; `unsafe` confined to audited modules with mandatory `SAFETY:` justification
 (`UNSAFE-RUST-POLICY.md`); a small kernel; `overflow-checks = true` even in release, because
 a silent wrap in a kernel is a bug regardless of profile; M1A canonical physical ownership
-(reserved-wins, frame zero reserved); M1B strict W^X ELF segment mapping, `NX` on data/stack/
-heap/direct-map, `CR0.WP` write protection, unmapped stack/heap guard pages, and RAM-only
-direct-map exclusion of MMIO/reserved space (ADR-0006, ADR-0007). **Rust and page-table
-protections narrow this class — they do not eliminate logic bugs.**
+(reserved-wins, frame zero reserved); M1B strict physical-frame W^X across all virtual aliases
+(excluding `KernelImage` from the direct map and mapping `BootInfo`/`AcpiReclaimable` read-only),
+`NX` on data/stack/heap/direct-map, `CR0.WP` write protection, `MAXPHYADDR` PTE bounds, unmapped
+stack/heap guard pages, checked heap double-free rejection, and RAM-only direct-map exclusion of
+MMIO/reserved space (ADR-0006, ADR-0007 `PROPOSED`). **Rust and page-table protections narrow
+this class — they do not eliminate logic bugs.**
 
 ### T8 — Filesystem corruption
 *Planned:* checksums, copy-on-write transactions, crash-consistency testing with fault

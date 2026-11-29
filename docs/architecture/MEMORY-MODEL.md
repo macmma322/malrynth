@@ -1,6 +1,6 @@
 # Malrynth Memory Model
 
-**Status:** ACCEPTED for M1A/M1B architecture; M1A implemented, M1B in progress.
+**Status:** M1A physical-ownership model ACCEPTED; M1B virtual-memory layout and cross-alias W^X model PROPOSED (implemented as `EXPERIMENTAL` pending maintainer acceptance of [ADR-0007](../adr/ADR-0007-virtual-address-space-layout.md)).
 **Depends on:** [ADR-0004](../adr/ADR-0004-kernel-object-model.md), [ADR-0006](../adr/ADR-0006-physical-direct-map-scope.md), [ADR-0007](../adr/ADR-0007-virtual-address-space-layout.md), [M1A](../roadmap/M1A-PHYSICAL-MEMORY.md).
 
 ## Overview
@@ -11,57 +11,57 @@ capability-backed `AddressSpace` / `MemoryObject` management (M3):
 1. **Physical memory layer (M1A):** Canonicalizes the untrusted firmware memory map into sorted,
    non-overlapping page-granular `CanonicalRegion` records, reserves firmware/kernel/handoff/
    framebuffer/metadata ranges, and manages allocatable RAM via a deterministic two-bitmap
-   `BitmapAllocator`.
+   `BitmapAllocator` (supporting bounded `< 4 GiB` bootstrap frame selection before `CR3` switches
+   and full-RAM frame allocation afterwards).
 2. **Kernel virtual layout and 4-level page tables (M1B):** Establishes the canonical higher-half
-   virtual address space defined in ADR-0007, enforces W^X segment permissions, guards kernel
-   stacks, builds the RAM-only direct map, maps validated MMIO explicitly, and provides the
-   bootstrap kernel heap (`alloc`).
-3. **Per-process `AddressSpace` objects (M2/M3):** Builds on M1B's page-table abstraction so
+   virtual address space proposed in ADR-0007, enforces hierarchical and cross-alias physical W^X
+   permissions, guards kernel and exception stacks, builds the RAM-only direct map, maps validated
+   MMIO explicitly, and provides the bounded bootstrap kernel heap (`alloc`).
+3. **Per-process `AddressSpace` objects (M2/M3):** Builds on M1B's `AddressSpace` abstraction so
    every address space owns an isolated PML4 root with shared kernel higher-half entries and
    capability-attenuated user-space mappings in the lower half.
 
 ## Address space invariants
 
-1. **W^X everywhere:** No page table entry may ever carry both write (`WRITABLE`) and execute
-   (`!NO_EXECUTE`) permissions simultaneously. Page-table builder APIs reject `WRITABLE |
-   EXECUTABLE` requests at construction time.
-2. **NX enabled before switching to Malrynth tables:** `IA32_EFER.NXE` is enabled prior to
-   loading any page table containing `NO_EXECUTE` entries, and `CR0.WP` is enabled so kernel
-   read-only segments cannot be overwritten silently from ring 0.
-3. **RAM-only direct map (ADR-0006):** Only physical regions classified as ordinary WB-safe RAM
-   (`Usable`, `KernelImage`, `BootInfo`, `AcpiReclaimable`, `AllocatorMetadata`) enter the direct
-   map (`0xFFFF_8000_0000_0000+`). `Reserved`, gaps, `UefiRuntime`, and `Framebuffer`/MMIO remain
-   unmapped in the direct map.
-4. **No cache-attribute aliasing:** Physical pages mapped in the Explicit MMIO Window are
-   disjoint from the RAM direct map.
-5. **Guarded kernel stacks:** Every mapped kernel stack is bracketed by at least one unmapped
-   4 KiB guard page (`PRESENT = 0`) so stack overflow traps with a page fault instead of silently
-   corrupting adjacent kernel memory.
-6. **`AddressSpace` abstraction:** Page-table operations are encapsulated in a `PageTableRoot` /
-   `AddressSpace` structure rather than assuming a single static global page table, preserving
-   ADR-0004's per-process isolation path.
+1. **Physical-frame W^X and read-only integrity across all aliases:** Neither raw leaf PTE flags nor
+   hierarchical effective permissions (`PML4`..`PT`) may permit simultaneous write and execute, AND
+   no executable (`.text`) or read-only (`.rodata`, `BootInfo`, `AcpiReclaimable`) physical frame
+   may possess a writable virtual alias anywhere in the `AddressSpace`.
+2. **Hardware protection controls verified live:** `IA32_EFER.NXE` (bit 11) and `CR0.WP` (bit 16)
+   are enabled before activating Malrynth tables and explicitly re-verified after switching `CR3`,
+   alongside `CR4.LA57 == 0` and `CPUID` `MAXPHYADDR` bounds on every PTE physical address.
+3. **Scoped RAM-only direct map (ADR-0006):**
+   - `Usable` and `AllocatorMetadata` enter `DIRECT_MAP_BASE` (`0xFFFF_8000_0000_0000+`) as `RW-` + `NX` (WB).
+   - `AcpiReclaimable` and the validated `BootInfo` struct page(s) enter `DIRECT_MAP_BASE` as `R--` + `NX` (WB), never coalescing across `ReadOnly`/`ReadWrite` boundaries into 2 MiB huge pages.
+   - `KernelImage`, dead UEFI loader regions, `Reserved`, gaps, `UefiRuntime`, and `Framebuffer`
+     remain unmapped in the direct map, and temporary `.boot`/`.boot.bss` pages are retired after `CR3`.
+4. **No cache-attribute aliasing:** Physical pages mapped in the Explicit MMIO Window are disjoint
+   from the RAM direct map and verified against cache-mode conflicts by `audit_invariants_with_scratch`.
+5. **Guarded stacks:** Every mapped boot and IST exception stack is bracketed by unmapped guard
+   pages (`PRESENT = 0`) below and above so stack overflow or underflow traps with a page fault.
+6. **Pre-`CR3` independence from UEFI stack placement:** `.text.boot` switches onto a dedicated
+   32 KiB `.bss.boot` stack below 4 GiB immediately upon loading bootstrap `CR3`, and constrains
+   early metadata and page-table allocations below `BOOTSTRAP_IDENTITY_LIMIT` (`4 GiB`).
 
 ## Kernel heap (`alloc`) bootstrap
 
 M1B provides a bounded kernel heap mapped in the Kernel Heap window
 (`0xFFFF_C000_0000_0000+`, `RW-`, `NX`), backed by physical frames allocated from the M1A
-`BitmapAllocator` and flanked by unmapped guard pages. The heap supports `extern crate alloc`
-via a minimal linked-list / free-block allocator suitable for single-core M1B initialization (and
-later wrapped in a spinlock in M1F before SMP bring-up).
+`BitmapAllocator` and flanked by unmapped guard pages. `FreeListHeap` enforces 32-byte block
+alignment, arena bounds, magic state tags (`FREE_MAGIC` / `ALLOCATED_MAGIC`), bidirectional
+coalescing, `verify_invariants()` cycle/byte-conservation checks, and safe rejection of double-free
+or invalid pointers.
 
 ## Verification requirements
 
 - **Host unit tests:**
-  - Page-table index calculation, flag translation, and W^X invariant enforcement (rejecting
-    writable+executable mappings).
-  - Direct-map filter proving `Reserved`, `Framebuffer`, `UefiRuntime`, and gaps are never
-    included in direct-map plans, and `phys -> virt` fails closed for unmapped addresses.
-  - Guard-page reservation around kernel stacks and heap bounds.
-  - Heap allocator alloc/free/coalesce/OOM/alignment invariants on host buffers.
+  - Hierarchical effective permission computation, parent-flag conflict detection, `MAXPHYADDR`
+    bounds, and cross-alias physical permission & cache-mode auditing across 4 KiB and 2 MiB leaves.
+  - Direct-map exclusion of `KernelImage`, dead `BootInfo` allocations, `Reserved`, `UefiRuntime`,
+    and `Framebuffer`, plus non-coalescing of `ReadOnly` `AcpiReclaimable` with `ReadWrite` `Usable`.
+  - Kernel segment validation rejecting conflicting shared physical/virtual pages and `.boot` aliases.
+  - Heap alignment, overflow, fragmentation, exhaustion, ZST, and double-free rejection tests.
 - **Live QEMU validation:**
-  - Transition from physical `.boot` trampoline into `0xFFFF_FFFF_8000_0000+` higher half.
-  - Switch `CR3` to Malrynth-owned page tables and `RSP` to guarded higher-half kernel stack.
-  - Live `alloc` (`Vec`/`Box`) self-test and page-table walk verification (`W^X`, guard pages,
-    direct-map exclusions).
-  - Existing M0 (`MALRYNTH_M0_BOOT_OK`), M1A (`MALRYNTH_M1A_MEMORY_OK`), panic-path backtrace,
-    and build reproducibility gates remain green.
+  - Multi-RAM boots (including `>= 4 GiB` configurations exercising high UEFI stacks and high RAM),
+    `CR0.WP` / `EFER.NXE` / `CR3` verification, `alloc` + heap invariant self-check, and M1C fault
+    injection proving live guard-page, read-only, unmapped, and NX fault trapping.
