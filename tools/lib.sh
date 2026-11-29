@@ -69,10 +69,131 @@ KERNEL_RUSTFLAGS="-C relocation-model=static -C code-model=kernel -C force-frame
 LOADER_RUSTFLAGS="-C link-arg=/Brepro -C link-arg=/DEBUG:NONE ${REMAP_FLAGS[*]}"
 readonly KERNEL_RUSTFLAGS LOADER_RUSTFLAGS
 
-# The exact strings the kernel emits. CI asserts on these and nothing else.
+# The exact stage and marker strings the kernel emits. Keep synchronized with
+# `tools/windows/malrynth_tooling/config.py` (`tests/windows-tooling/test_flag_contract.py`
+# verifies both definitions match).
+readonly EXPECTED_BOOT_STAGE="M1B"
 readonly BOOT_OK_MARKER="MALRYNTH_M0_BOOT_OK"
 readonly M1A_OK_MARKER="MALRYNTH_M1A_MEMORY_OK"
+readonly M1B_OK_MARKER="MALRYNTH_M1B_VMEM_OK"
+readonly M1C_OK_MARKER="MALRYNTH_M1C_EXCEPTIONS_OK"
 readonly BOOT_FAIL_MARKER="MALRYNTH_M0_BOOT_FAIL"
+
+# Prints the ordered markers required for a normal boot of `<stage>` (`M0|M1A|M1B|M1C`).
+stage_required_markers() {
+    case "${1:-}" in
+        M0)  printf '%s\n' "${BOOT_OK_MARKER}" ;;
+        M1A) printf '%s\n%s\n' "${M1A_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1B) printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1C) printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        *)   return 1 ;;
+    esac
+}
+
+# Prints the prerequisite stage markers expected BEFORE a deliberate `panic-test` triggers.
+stage_panic_prerequisite_markers() {
+    case "${1:-}" in
+        M0)  ;;
+        M1A) printf '%s\n' "${M1A_OK_MARKER}" ;;
+        M1B) printf '%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" ;;
+        M1C) printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" ;;
+        *)   return 1 ;;
+    esac
+}
+
+# Stage-aware boot serial classifier shared by `tools/run-qemu` and regression tests.
+# Prints one of:
+#   ok | pending | fail-marker | unexpected-panic | malformed-marker |
+#   contradictory-marker | missing-stage-marker
+classify_boot_serial() {
+    local stage="$1"
+    local content="$2"
+    local -a required=()
+    mapfile -t required < <(stage_required_markers "${stage}") || return 2
+
+    local line trimmed saw_panic=0 saw_fail=0
+    local -a seen_markers=()
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+        # Trim leading/trailing horizontal whitespace for logical line matching.
+        trimmed="${line#"${line%%[![:space:]]*}"}"
+        trimmed="${trimmed%"${trimmed##*[![:space:]]}"}"
+        [[ -z "${trimmed}" ]] && continue
+
+        if [[ "${trimmed}" == "${BOOT_FAIL_MARKER}" || "${trimmed}" =~ ^MALRYNTH_[A-Z0-9_]+_FAIL$ ]]; then
+            saw_fail=1
+            continue
+        fi
+        if [[ "${trimmed}" =~ ^KERNEL\ PANIC($|:|[[:space:]]) || "${trimmed}" =~ ^EXCEPTION\ FAULT($|:|[[:space:]]) ]]; then
+            saw_panic=1
+            continue
+        fi
+        if [[ "${trimmed}" == *"MALRYNTH_"* ]]; then
+            case "${trimmed}" in
+                "${BOOT_OK_MARKER}"|"${M1A_OK_MARKER}"|"${M1B_OK_MARKER}"|"${M1C_OK_MARKER}")
+                    local prev
+                    for prev in "${seen_markers[@]}"; do
+                        if [[ "${prev}" == "${trimmed}" ]]; then
+                            printf 'contradictory-marker\n'
+                            return 0
+                        fi
+                    done
+                    seen_markers+=("${trimmed}")
+                    ;;
+                *)
+                    printf 'malformed-marker\n'
+                    return 0
+                    ;;
+            esac
+        fi
+    done <<< "${content}"
+
+    if (( saw_fail == 1 )); then
+        printf 'fail-marker\n'
+        return 0
+    fi
+    if (( saw_panic == 1 )); then
+        for m in "${seen_markers[@]}"; do
+            if [[ "${m}" == "${BOOT_OK_MARKER}" ]]; then
+                printf 'unexpected-panic\n'
+                return 0
+            fi
+        done
+        if [[ "${3:-poll}" == "final" ]]; then
+            printf 'unexpected-panic\n'
+            return 0
+        fi
+        printf 'pending\n'
+        return 0
+    fi
+
+    # Check whether all required markers appeared in exact chronological order.
+    local req_idx=0
+    local req_total="${#required[@]}"
+    local m
+    for m in "${seen_markers[@]}"; do
+        if (( req_idx < req_total )) && [[ "${m}" == "${required[req_idx]}" ]]; then
+            req_idx=$((req_idx + 1))
+        elif [[ "${m}" == "${BOOT_OK_MARKER}" ]]; then
+            # Final completion marker arrived before an earlier required stage marker!
+            printf 'missing-stage-marker\n'
+            return 0
+        fi
+    done
+
+    if (( req_idx == req_total )); then
+        printf 'ok\n'
+        return 0
+    fi
+
+    for m in "${seen_markers[@]}"; do
+        if [[ "${m}" == "${BOOT_OK_MARKER}" ]]; then
+            printf 'missing-stage-marker\n'
+            return 0
+        fi
+    done
+
+    printf 'pending\n'
+}
 
 if [[ -t 1 ]]; then
     C_RED=$'\033[31m'; C_GRN=$'\033[32m'; C_YEL=$'\033[33m'

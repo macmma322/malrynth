@@ -25,9 +25,42 @@ from pathlib import Path
 TARGET_LOADER = "x86_64-unknown-uefi"
 TARGET_KERNEL = "x86_64-unknown-none"
 
+EXPECTED_BOOT_STAGE = "M1B"
 BOOT_OK_MARKER = "MALRYNTH_M0_BOOT_OK"
 M1A_OK_MARKER = "MALRYNTH_M1A_MEMORY_OK"
+M1B_OK_MARKER = "MALRYNTH_M1B_VMEM_OK"
+M1C_OK_MARKER = "MALRYNTH_M1C_EXCEPTIONS_OK"
 BOOT_FAIL_MARKER = "MALRYNTH_M0_BOOT_FAIL"
+
+KNOWN_SUCCESS_MARKERS = (
+    BOOT_OK_MARKER,
+    M1A_OK_MARKER,
+    M1B_OK_MARKER,
+    M1C_OK_MARKER,
+)
+
+STAGE_REQUIRED_MARKERS: dict[str, tuple[str, ...]] = {
+    "M0": (BOOT_OK_MARKER,),
+    "M1A": (M1A_OK_MARKER, BOOT_OK_MARKER),
+    "M1B": (M1A_OK_MARKER, M1B_OK_MARKER, BOOT_OK_MARKER),
+    "M1C": (M1A_OK_MARKER, M1B_OK_MARKER, M1C_OK_MARKER, BOOT_OK_MARKER),
+}
+
+
+def stage_required_markers(stage: str) -> tuple[str, ...]:
+    """Return the exact ordered markers required for a normal boot of ``stage``."""
+    try:
+        return STAGE_REQUIRED_MARKERS[stage]
+    except KeyError as exc:
+        raise ValueError(
+            f"unsupported boot stage {stage!r}; expected one of {tuple(STAGE_REQUIRED_MARKERS)}"
+        ) from exc
+
+
+def stage_panic_prerequisite_markers(stage: str) -> tuple[str, ...]:
+    """Return prerequisite stage markers expected before deliberate ``panic-test`` triggers."""
+    required = stage_required_markers(stage)
+    return tuple(m for m in required if m != BOOT_OK_MARKER)
 
 
 def find_repo_root(start_path: Path | None = None) -> Path:

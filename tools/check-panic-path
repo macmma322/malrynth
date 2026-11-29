@@ -1,20 +1,26 @@
 #!/usr/bin/env bash
-# Verifies the kernel panic path end to end.
+# Verifies the kernel panic path end to end for the configured stage.
 #
-# The panic handler is correctness-critical and is never exercised by a healthy boot, so
-# without a deliberate test it is code that has never run. This builds the kernel with the
-# `panic-test` feature, boots it, and asserts that the kernel:
-#
+# Builds the kernel with `panic-test`, boots it, and asserts that the kernel:
+#   * emits every prerequisite milestone marker for the configured stage,
 #   * reports the panic with a source location,
-#   * prints a backtrace with more than one frame,
-#   * emits the FAILURE marker and never the success marker,
-#   * produces addresses that tools/symbolize can resolve.
+#   * prints a backtrace with multiple plausible frames,
+#   * emits the FAILURE marker and never the final M0 success marker,
+#   * produces addresses that `tools/symbolize` can resolve.
 #
-# The normal kernel is rebuilt afterwards so the ESP is never left holding a test image.
-#
-# Usage: tools/check-panic-path
+# Usage: tools/check-panic-path [--stage M0|M1A|M1B|M1C]
 
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+
+STAGE="${EXPECTED_BOOT_STAGE}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --stage) STAGE="$2"; shift 2 ;;
+        *) die "unknown argument: $1" ;;
+    esac
+done
+stage_panic_prerequisite_markers "${STAGE}" >/dev/null \
+    || die "unsupported boot stage: ${STAGE}"
 
 need_cmd cargo
 need_cmd python3
@@ -32,16 +38,15 @@ RUSTFLAGS="${KERNEL_RUSTFLAGS}" cargo build \
 cp -f "${CARGO_TARGET_DIR}/${TARGET_KERNEL}/release/malrynth-kernel" \
       "${ESP_DIR}/malrynth/kernel.elf"
 
-info "booting the panic-test kernel (expected to FAIL)"
-# run-qemu returns non-zero on the failure marker, which is the expected outcome here.
-"${MALRYNTH_ROOT}/tools/run-qemu" --timeout 60 --quiet >/dev/null 2>&1 || true
+info "booting the panic-test kernel (stage=${STAGE}, expected to FAIL)"
+"${MALRYNTH_ROOT}/tools/run-qemu" --stage "${STAGE}" --timeout 60 --quiet >/dev/null 2>&1 || true
 
 LOG="${BUILD_DIR}/serial.log"
 [[ -f "${LOG}" ]] || die "no serial log produced"
 CLEAN="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${LOG}")"
 
 failures=0
-expect() {  # expect <description> <grep-pattern>
+expect() {
     if grep -qE "$2" <<< "${CLEAN}"; then ok "$1"; else fail "$1"; failures=$((failures + 1)); fi
 }
 reject() {
@@ -49,14 +54,16 @@ reject() {
 }
 
 expect "panic reported"                 '^KERNEL PANIC'
-expect "M1A marker emitted"              "^${M1A_OK_MARKER}\$"
+while IFS= read -r marker; do
+    [[ -z "${marker}" ]] && continue
+    expect "${marker} emitted" "^${marker}\$"
+done < <(stage_panic_prerequisite_markers "${STAGE}")
 expect "panic source location reported" '^  at .*\.rs:[0-9]+:[0-9]+'
 expect "panic message reported"         'panic-test: this panic is intentional'
 expect "backtrace printed"              '^backtrace:'
 expect "failure marker emitted"         "^${BOOT_FAIL_MARKER}\$"
 reject "success marker NOT emitted"     "^${BOOT_OK_MARKER}\$"
 
-# A single frame would mean the walk failed immediately; a real chain has several.
 frames=$(grep -cE '^[[:space:]]*#[0-9]+[[:space:]]+0x[0-9a-f]{16}[[:space:]]*$' <<< "${CLEAN}" || true)
 if (( frames >= 2 )); then
     ok "backtrace has ${frames} frames"
@@ -75,7 +82,7 @@ fi
 
 echo
 if (( failures == 0 )); then
-    ok "panic path verified"
+    ok "panic path verified (${STAGE})"
     exit 0
 fi
 fail "${failures} panic-path check(s) failed"

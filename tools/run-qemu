@@ -1,143 +1,245 @@
 #!/usr/bin/env bash
-# Boots the current Malrynth image under QEMU and asserts the M0 and M1A success markers.
+# Boots the current Malrynth image under QEMU and asserts exact stage-configured markers.
 #
 # This is the boot smoke test. Its contract:
 #
+#   * Expected boot stage comes from `EXPECTED_BOOT_STAGE` in `tools/lib.sh` (or `--stage`),
+#     never from whichever markers happen to appear.
 #   * QEMU is started headless with serial captured to a file.
-#   * The log is polled for the failure marker, both success markers, or a timeout.
+#   * Rejects missing, malformed, contradictory, out-of-order, panic, or failure markers.
 #   * QEMU is terminated deterministically in every path, including on interrupt.
-#   * Exit status is 0 ONLY if both success markers appeared AND the failure marker did not.
+#   * Re-classifies final serial output after teardown so late failures always win.
 #
-# It must never pass merely because QEMU exited: a firmware that drops to the UEFI shell
-# also "exits cleanly", and so does a triple fault with -no-reboot.
-#
-# Usage: tools/run-qemu [--timeout SECONDS] [--interactive] [--quiet]
+# Usage:
+#   tools/run-qemu [--timeout SECONDS] [--stage M0|M1A|M1B|M1C] [--memory-mib MIB]
+#                  [--cpu MODEL] [--smp N] [--drive-image IMG] [--screendump PPM]
+#                  [--serial-log PATH] [--interactive] [--quiet] [-- <custom-cmd>...]
 
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
 TIMEOUT=60
+STAGE="${EXPECTED_BOOT_STAGE}"
+MEMORY_MIB=1024
+CPU_MODEL="qemu64"
+SMP_COUNT=1
+DRIVE_IMAGE=""
+SCREENDUMP_PATH=""
+SERIAL_OVERRIDE=""
 INTERACTIVE=0
 QUIET=0
+CUSTOM_CMD=()
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --timeout) TIMEOUT="$2"; shift 2 ;;
+        --stage) STAGE="$2"; shift 2 ;;
+        --memory-mib) MEMORY_MIB="$2"; shift 2 ;;
+        --cpu) CPU_MODEL="$2"; shift 2 ;;
+        --smp) SMP_COUNT="$2"; shift 2 ;;
+        --drive-image) DRIVE_IMAGE="$2"; shift 2 ;;
+        --screendump) SCREENDUMP_PATH="$2"; shift 2 ;;
+        --serial-log) SERIAL_OVERRIDE="$2"; shift 2 ;;
         --interactive) INTERACTIVE=1; shift ;;
         --quiet) QUIET=1; shift ;;
-        -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        --) shift; CUSTOM_CMD=("$@"); break ;;
         *) die "unknown argument: $1" ;;
     esac
 done
 
-need_cmd qemu-system-x86_64
-
-[[ -f "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI" ]] \
-    || die "no boot image; run tools/build first"
-[[ -f "${ESP_DIR}/malrynth/kernel.elf" ]] \
-    || die "no kernel image; run tools/build first"
-
-read -r OVMF_CODE OVMF_VARS < <(find_ovmf) \
-    || die "OVMF firmware not found. Install the 'ovmf' package (Debian/Ubuntu) or
-        'edk2-ovmf' (Fedora/Arch). tools/doctor lists the paths probed."
+stage_required_markers "${STAGE}" >/dev/null \
+    || die "unsupported boot stage: ${STAGE} (expected M0, M1A, M1B, or M1C)"
+[[ "${TIMEOUT}" =~ ^[0-9]+$ ]] && (( TIMEOUT > 0 )) \
+    || die "timeout must be a positive integer: ${TIMEOUT}"
+[[ "${MEMORY_MIB}" =~ ^[0-9]+$ ]] && (( MEMORY_MIB > 0 )) \
+    || die "memory-mib must be a positive integer: ${MEMORY_MIB}"
+[[ "${SMP_COUNT}" =~ ^[0-9]+$ ]] && (( SMP_COUNT > 0 )) \
+    || die "smp must be a positive integer: ${SMP_COUNT}"
 
 mkdir -p "${BUILD_DIR}"
-SERIAL_LOG="${BUILD_DIR}/serial.log"
-VARS_COPY="${BUILD_DIR}/OVMF_VARS.fd"
-
-# The variable store must be writable and must start from a pristine copy every run:
-# a carried-over store makes boot order depend on previous runs, which would make this
-# test non-deterministic in exactly the way a boot test must not be.
-cp -f "${OVMF_VARS}" "${VARS_COPY}"
+RUN_DIR="$(mktemp -d "${BUILD_DIR}/qemu-run.XXXXXX")"
+SERIAL_LOG="${SERIAL_OVERRIDE:-${BUILD_DIR}/serial.log}"
+VARS_COPY="${RUN_DIR}/OVMF_VARS.fd"
+QMP_SOCK="${RUN_DIR}/qmp.sock"
+mkdir -p "$(dirname -- "${SERIAL_LOG}")"
 : > "${SERIAL_LOG}"
 
 QEMU_PID=""
 cleanup() {
     if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
         kill -TERM "${QEMU_PID}" 2>/dev/null || true
-        # Give QEMU a moment to exit on its own, then insist.
         for _ in $(seq 1 20); do
-            kill -0 "${QEMU_PID}" 2>/dev/null || return 0
+            kill -0 "${QEMU_PID}" 2>/dev/null || break
             sleep 0.1
         done
         kill -KILL "${QEMU_PID}" 2>/dev/null || true
     fi
+    rm -rf "${RUN_DIR}" 2>/dev/null || true
 }
 trap cleanup EXIT INT TERM
 
-# -machine q35     : the modern chipset Malrynth targets (PCIe, AHCI, no legacy PIIX).
-# -m 1024          : must exceed KERNEL_PHYS_BASE (256 MiB) with room for the image.
-# -cpu qemu64      : a deliberately plain CPU model; M0 must not depend on host features.
-# pflash CODE/VARS : the split OVMF layout, code read-only, variables writable.
-# fat:rw:esp       : QEMU's virtual FAT. Avoids needing root or mtools to build an ESP;
-#                    see docs/roadmap/M0.md for the real-image gap this leaves.
-# -display none    : headless. GOP is still provided by the default VGA device, so the
-#                    framebuffer discovery path is genuinely exercised.
-# -no-reboot       : a triple fault stops the VM instead of silently rebooting forever.
-QEMU_ARGS=(
-    -machine q35
-    -m 1024
-    -cpu qemu64
-    -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
-    -drive "if=pflash,format=raw,file=${VARS_COPY}"
-    -drive "format=raw,file=fat:rw:${ESP_DIR}"
-    -display none
-    -net none
-    -no-reboot
-)
+if (( ${#CUSTOM_CMD[@]} == 0 )); then
+    need_cmd qemu-system-x86_64
 
-if [[ "${INTERACTIVE}" == "1" ]]; then
-    info "starting QEMU interactively (Ctrl-A X to quit)"
-    exec qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial mon:stdio
+    if [[ -n "${DRIVE_IMAGE}" ]]; then
+        [[ -f "${DRIVE_IMAGE}" ]] || die "drive image not found: ${DRIVE_IMAGE}"
+        DRIVE_SPEC="format=raw,file=${DRIVE_IMAGE}"
+    else
+        [[ -f "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI" ]] \
+            || die "no boot image; run tools/build first"
+        [[ -f "${ESP_DIR}/malrynth/kernel.elf" ]] \
+            || die "no kernel image; run tools/build first"
+        DRIVE_SPEC="format=raw,file=fat:rw:${ESP_DIR}"
+    fi
+
+    read -r OVMF_CODE OVMF_VARS < <(find_ovmf) \
+        || die "OVMF firmware not found. Install the 'ovmf' package (Debian/Ubuntu) or
+        'edk2-ovmf' (Fedora/Arch). tools/doctor lists the paths probed."
+
+    cp -f "${OVMF_VARS}" "${VARS_COPY}"
+
+    QEMU_ARGS=(
+        -machine q35
+        -m "${MEMORY_MIB}"
+        -cpu "${CPU_MODEL}"
+        -smp "${SMP_COUNT}"
+        -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
+        -drive "if=pflash,format=raw,file=${VARS_COPY}"
+        -drive "${DRIVE_SPEC}"
+        -display none
+        -net none
+        -no-reboot
+    )
+    if [[ -n "${SCREENDUMP_PATH}" ]]; then
+        mkdir -p "$(dirname -- "${SCREENDUMP_PATH}")"
+        QEMU_ARGS+=(-qmp "unix:${QMP_SOCK},server=on,wait=off")
+    fi
+
+    if [[ "${INTERACTIVE}" == "1" ]]; then
+        info "starting QEMU interactively (Ctrl-A X to quit)"
+        rm -rf "${RUN_DIR}" 2>/dev/null || true
+        cp -f "${OVMF_VARS}" "${BUILD_DIR}/OVMF_VARS.fd"
+        QEMU_ARGS[8]="if=pflash,format=raw,file=${BUILD_DIR}/OVMF_VARS.fd"
+        exec qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial mon:stdio
+    fi
+
+    info "booting Malrynth (${STAGE}, ${MEMORY_MIB} MiB, cpu=${CPU_MODEL}, smp=${SMP_COUNT}, timeout=${TIMEOUT}s)"
+    qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "file:${SERIAL_LOG}" \
+        >"${BUILD_DIR}/qemu.stderr" 2>&1 &
+    QEMU_PID=$!
+else
+    info "running custom boot supervisor command (${STAGE}, timeout=${TIMEOUT}s)"
+    "${CUSTOM_CMD[@]}" >"${BUILD_DIR}/qemu.stderr" 2>&1 &
+    QEMU_PID=$!
 fi
-
-info "booting Malrynth M1A under QEMU (timeout ${TIMEOUT}s)"
-qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "file:${SERIAL_LOG}" \
-    >"${BUILD_DIR}/qemu.stderr" 2>&1 &
-QEMU_PID=$!
 
 clean_serial() {
     sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${SERIAL_LOG}" 2>/dev/null || true
 }
 
-result="timeout"
-deadline=$(( SECONDS + TIMEOUT ))
-while (( SECONDS < deadline )); do
+capture_screendump() {
+    [[ -n "${SCREENDUMP_PATH}" && -S "${QMP_SOCK}" ]] || return 0
+    python3 - "${QMP_SOCK}" "${SCREENDUMP_PATH}" <<'PY' || true
+import json, socket, sys, time
+sock_path, out_path = sys.argv[1], sys.argv[2]
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(5.0)
+    s.connect(sock_path)
+    _ = s.recv(4096)
+    s.sendall(b'{"execute":"qmp_capabilities"}\r\n')
+    time.sleep(0.05)
+    _ = s.recv(4096)
+    cmd = json.dumps({"execute": "screendump", "arguments": {"filename": out_path}}) + "\r\n"
+    s.sendall(cmd.encode("utf-8"))
+    deadline = time.monotonic() + 5.0
+    buf = b""
+    while time.monotonic() < deadline:
+        chunk = s.recv(4096)
+        if not chunk:
+            break
+        buf += chunk
+        if b'"return"' in buf or b'"error"' in buf:
+            break
+PY
+}
+
+terminal_reason="timeout"
+start_epoch="$(date +%s)"
+deadline_epoch=$(( start_epoch + TIMEOUT ))
+while (( $(date +%s) < deadline_epoch )); do
     cleaned_log="$(clean_serial)"
-    if grep -qxF "${BOOT_FAIL_MARKER}" <<< "${cleaned_log}"; then
-        result="fail-marker"; break
-    fi
-    if grep -qxF "${BOOT_OK_MARKER}" <<< "${cleaned_log}" \
-        && grep -qxF "${M1A_OK_MARKER}" <<< "${cleaned_log}"; then
-        result="ok"; break
+    status="$(classify_boot_serial "${STAGE}" "${cleaned_log}")"
+    if [[ "${status}" != "pending" ]]; then
+        terminal_reason="classified"
+        if [[ "${status}" == "ok" ]]; then
+            capture_screendump
+        fi
+        break
     fi
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
-        # QEMU exited before emitting any marker. This is a failure, not a success.
-        result="qemu-exited"; break
+        terminal_reason="qemu-exited"
+        break
     fi
-    sleep 0.2
+    sleep 0.1
 done
 
-cleanup
+if [[ -n "${QEMU_PID}" ]] && kill -0 "${QEMU_PID}" 2>/dev/null; then
+    kill -TERM "${QEMU_PID}" 2>/dev/null || true
+    for _ in $(seq 1 20); do
+        kill -0 "${QEMU_PID}" 2>/dev/null || break
+        sleep 0.1
+    done
+    kill -KILL "${QEMU_PID}" 2>/dev/null || true
+fi
 QEMU_PID=""
+
+final_cleaned="$(clean_serial)"
+final_status="$(classify_boot_serial "${STAGE}" "${final_cleaned}" final)"
+
+if [[ "${terminal_reason}" == "timeout" ]]; then
+    # Even on timeout, if a failure/panic/malformed marker was emitted, report that specific fault;
+    # never let a late post-timeout success marker turn a timed-out boot into `ok`.
+    if [[ "${final_status}" == "ok" || "${final_status}" == "pending" ]]; then
+        result="timeout"
+    else
+        result="${final_status}"
+    fi
+elif [[ "${final_status}" != "pending" ]]; then
+    result="${final_status}"
+else
+    result="qemu-exited"
+fi
 
 if [[ "${QUIET}" != "1" ]]; then
     echo "----- serial output -----"
-    # Strip the ANSI escapes OVMF emits when it probes the console.
-    sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' "${SERIAL_LOG}" \
-        | grep -v '^\s*$' || true
+    printf '%s\n' "${final_cleaned}" | grep -v '^\s*$' || true
     echo "-------------------------"
 fi
 
+required_list="$(stage_required_markers "${STAGE}" | paste -sd ', ' -)"
 case "${result}" in
     ok)
-        ok "boot succeeded: observed ${BOOT_OK_MARKER} and ${M1A_OK_MARKER}"
+        ok "boot succeeded (${STAGE}): observed ${required_list}"
         exit 0 ;;
     fail-marker)
-        fail "kernel reported failure: observed ${BOOT_FAIL_MARKER}"
+        fail "kernel reported failure: observed failure marker"
+        exit 1 ;;
+    unexpected-panic)
+        fail "unexpected kernel panic or exception fault during normal boot"
+        exit 1 ;;
+    malformed-marker)
+        fail "malformed or unrecognized MALRYNTH_ marker line in serial output"
+        exit 1 ;;
+    contradictory-marker)
+        fail "duplicate or contradictory stage marker in serial output"
+        exit 1 ;;
+    missing-stage-marker)
+        fail "missing or out-of-order stage marker for ${STAGE} (expected: ${required_list})"
         exit 1 ;;
     qemu-exited)
-        fail "QEMU exited without emitting any marker (see ${BUILD_DIR}/qemu.stderr)"
+        fail "QEMU exited before completing stage ${STAGE} markers (expected: ${required_list})"
         exit 1 ;;
     timeout)
-        fail "timed out after ${TIMEOUT}s without observing ${BOOT_OK_MARKER} and ${M1A_OK_MARKER}"
+        fail "timed out after ${TIMEOUT}s waiting for stage ${STAGE} markers (${required_list})"
         exit 1 ;;
 esac

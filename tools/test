@@ -35,6 +35,7 @@ step() {
 
 step "engineering adoption" "${MALRYNTH_ROOT}/tools/check-adoption"
 step "engineering tool regressions" "${MALRYNTH_ROOT}/tests/test-engineering-tools.sh"
+step "stage-aware boot acceptance regressions" "${MALRYNTH_ROOT}/tests/test-boot-acceptance.sh"
 step "formatting"       cargo fmt --all -- --check
 step "lint (abi, host)" cargo clippy -p malrynth-abi --all-targets -- -D warnings
 step "lint (loader)"    env RUSTFLAGS="${LOADER_RUSTFLAGS}" \

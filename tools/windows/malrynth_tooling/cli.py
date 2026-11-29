@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from .build import build_image
-from .config import MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
+from .config import EXPECTED_BOOT_STAGE, MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
 from .doctor import run_doctor
 from .hardware import compatibility_profile, inspect_hardware
 from .pe_diff import diff_pe
@@ -57,6 +57,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         interactive=args.interactive,
         quiet=args.quiet,
         memory_mib=args.memory_mib,
+        expected_stage=args.stage,
+        cpu_model=args.cpu,
+        smp=args.smp,
+        drive_image=Path(args.drive_image) if args.drive_image else None,
+        screendump_path=Path(args.screendump) if args.screendump else None,
     )
     return 0 if result.is_success else 1
 
@@ -85,7 +90,7 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_check_panic_path(args: argparse.Namespace) -> int:
-    return check_panic_path(timeout=args.timeout)
+    return check_panic_path(timeout=args.timeout, expected_stage=args.stage)
 
 
 def cmd_hardware_inspect(args: argparse.Namespace) -> int:
@@ -263,6 +268,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run = subparsers.add_parser("run", help="Boot Malrynth image under supervised QEMU")
     p_run.add_argument("--timeout", type=float, default=60.0, help="Boot timeout in seconds (default 60)")
     p_run.add_argument("--memory-mib", type=int, default=1024, help="Guest RAM in MiB")
+    p_run.add_argument("--stage", default=EXPECTED_BOOT_STAGE, help="Expected milestone stage (M0|M1A|M1B|M1C)")
+    p_run.add_argument("--cpu", default="qemu64", help="QEMU CPU model (default: qemu64)")
+    p_run.add_argument("--smp", type=int, default=1, help="Guest vCPU count (default: 1)")
+    p_run.add_argument("--drive-image", default=None, help="Boot a raw GPT/FAT32 disk image instead of esp/")
+    p_run.add_argument("--screendump", default=None, help="Capture framebuffer PPM screendump via QMP")
     p_run.add_argument("--interactive", action="store_true", help="Run QEMU interactively in console")
     p_run.add_argument("--quiet", action="store_true", help="Suppress serial output dump")
     p_run.set_defaults(func=cmd_run)
@@ -273,6 +283,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_panic = subparsers.add_parser("check-panic-path", help="Validate deliberate kernel panic diagnostics")
     p_panic.add_argument("--timeout", type=float, default=60.0, help="Panic boot timeout in seconds")
+    p_panic.add_argument("--stage", default=EXPECTED_BOOT_STAGE, help="Expected milestone stage (M0|M1A|M1B|M1C)")
     p_panic.set_defaults(func=cmd_check_panic_path)
 
     p_hardware = subparsers.add_parser("hardware-inspect", help="Read-only host inventory and compatibility profile")
