@@ -1,7 +1,8 @@
 # M1A Physical Memory Ownership
 
-**Status:** internal stage implementation. `MALRYNTH_M1A_MEMORY_OK` is an M1A validation
-marker, not the final `MALRYNTH_M1_BOOT_OK` milestone marker.
+**Status:** INTEGRATED on `main` at `455c7b1`. `MALRYNTH_M1A_MEMORY_OK` is an M1A validation
+marker, not the final `MALRYNTH_M1_BOOT_OK` milestone marker. Adoption-branch validation is
+rerun after framework reconciliation.
 
 ## Handoff and trust transition
 

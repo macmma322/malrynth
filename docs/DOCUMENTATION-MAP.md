@@ -45,6 +45,11 @@ reader can act on it) · **AUTHORITATIVE** (reviewed, versioned, maintained)
 Owners are **roles, not people** — there is currently one person. The roles exist so
 responsibility is assignable when there are more.
 
+The adoption checkpoint, canonical engineering policy, rotating agent roles, and lifecycle
+workflow mappings live in `docs/operations/ENGINEERING-ADOPTION.md`,
+`docs/operations/ENGINEERING-POLICY.md`, `docs/operations/AGENT-ROLES.md`, and
+`docs/operations/ENGINEERING-WORKFLOWS.md`.
+
 ## Developer entry points
 
 - Native Windows: `python tools/windows/malrynth.py <doctor|build|test|verify|panic>`; see

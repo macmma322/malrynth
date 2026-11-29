@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Validates the project-local engineering adoption without changing the host.
+set -Eeuo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST_ONLY=0
+[[ "${1:-}" == "--manifest-only" ]] && MANIFEST_ONLY=1
+failures=0
+check() {
+    if "$@"; then printf '  ok   %s\n' "$*"; else printf '  FAIL %s\n' "$*" >&2; failures=$((failures + 1)); fi
+}
+check_not_contains() {
+    if grep -q "$1" "$2"; then printf '  FAIL grep -q %s %s\n' "$1" "$2" >&2; failures=$((failures + 1)); else printf '  ok   no %s in %s\n' "$1" "$2"; fi
+}
+for file in AGENTS.md CLAUDE.md GEMINI.md docs/operations/ENGINEERING-POLICY.md \
+    docs/operations/AGENT-ROLES.md docs/operations/ENGINEERING-WORKFLOWS.md \
+    docs/operations/ENGINEERING-ADOPTION.md manifests/capabilities.toml; do
+    check test -s "$ROOT/$file"
+done
+for file in AGENTS.md CLAUDE.md GEMINI.md; do
+    check grep -q 'docs/operations/ENGINEERING-POLICY.md' "$ROOT/$file"
+    check_not_contains '<PLACEHOLDER>' "$ROOT/$file"
+done
+check grep -q 'Independent security and architecture reviewer' "$ROOT/docs/operations/AGENT-ROLES.md"
+check grep -q 'guidance-only' "$ROOT/manifests/capabilities.toml"
+check grep -q 'engineering-environment@80af571bc7caab778d4491077c90e78c84faf3b1' "$ROOT/docs/operations/ENGINEERING-ADOPTION.md"
+check grep -q 'engineering-blueprint@f78799f38fd8ffcaa68e0e3f88e7227571141d54' "$ROOT/docs/operations/ENGINEERING-ADOPTION.md"
+if command -v python3 >/dev/null 2>&1; then
+    check python3 - "$ROOT/manifests/capabilities.toml" <<'PY'
+import sys
+import tomllib
+import re
+from pathlib import Path
+
+data = tomllib.loads(Path(sys.argv[1]).read_text())
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+require(data.get("schema_version") == 1, "capability schema_version must be 1")
+entries = data.get("capability")
+require(isinstance(entries, list) and entries, "capability entries are required")
+required = {"name", "source", "revision", "license", "providers", "status",
+            "verification", "network", "cost", "rollback"}
+allowed = {"active", "guidance-only", "rejected"}
+for entry in entries:
+    missing = required.difference(entry)
+    require(not missing, f"capability {entry.get('name', '<unnamed>')} missing {sorted(missing)}")
+    require(entry["status"] in allowed, f"invalid status for {entry['name']}")
+    require(isinstance(entry["providers"], list) and entry["providers"],
+            f"providers required for {entry['name']}")
+    if entry["status"] == "active":
+        require(re.fullmatch(r"[0-9a-f]{40}", entry["revision"]) is not None,
+                f"active capability {entry['name']} needs a full revision SHA")
+require({item["name"] for item in entries} >= {"malrynth-local-tools", "vercel-skills", "skillfish"},
+        "required capability entries are missing")
+PY
+else
+    echo "  FAIL python3 is required to validate the capability manifest" >&2
+    failures=$((failures + 1))
+fi
+if (( MANIFEST_ONLY == 0 )); then
+    sandbox="$(mktemp -d)"
+    cleanup() { rm -rf "$sandbox"; }
+    trap cleanup EXIT
+    owner="check-adoption-${BASHPID}-${RANDOM}"
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke "$owner"
+    if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke duplicate 2>/dev/null; then
+        echo '  FAIL duplicate task claim was accepted' >&2
+        failures=$((failures + 1))
+    else
+        echo '  ok   duplicate task claim was rejected'
+    fi
+    if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke wrong-owner 2>/dev/null; then
+        echo '  FAIL claim release accepted the wrong owner' >&2
+        failures=$((failures + 1))
+    else
+        echo '  ok   wrong-owner claim release was rejected'
+    fi
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke "$owner"
+    printf 'interrupted=true\n' > "$sandbox/.recovery-smoke.recover-owner.tmp.interrupted"
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --recover recovery-smoke recover-owner
+    for invalid in . .. ../escape foo/bar -; do
+        if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" "$invalid" invalid-owner 2>/dev/null; then
+            echo "  FAIL invalid task id accepted: ${invalid}" >&2
+            failures=$((failures + 1))
+        else
+            echo "  ok   invalid task id rejected: ${invalid}"
+        fi
+    done
+fi
+if (( failures == 0 )); then
+    echo 'adoption checks passed'
+else
+    echo "${failures} adoption check(s) failed" >&2
+    exit 1
+fi

@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Portable project mappings for shared lifecycle workflow names.
+set -Eeuo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+name="${1:-}"
+case "$name" in
+    adopt-project|resume-project|project-reconcile)
+        echo "${name}: read-only checkpoint"
+        "$ROOT/tools/status"
+        git -C "$ROOT" status --short --branch
+        echo "review docs/operations/ENGINEERING-ADOPTION.md and claim work with tools/claim-task" ;;
+    branch-audit) git -C "$ROOT" branch -avv ;;
+    worktree-audit) git -C "$ROOT" worktree list ;;
+    disk-audit) df -h "$ROOT"; du -sh "$ROOT/target" "$ROOT/build" "$ROOT/esp" 2>/dev/null || true ;;
+    doctor) exec "$ROOT/tools/doctor" ;;
+    discover) "$ROOT/tools/status"; find "$ROOT/docs/roadmap" "$ROOT/docs/adr" -maxdepth 1 -type f | sort ;;
+    skill-audit) exec "$ROOT/tools/check-adoption" --manifest-only ;;
+    polish-audit) cargo fmt --all -- --check; git -C "$ROOT" diff --check ;;
+    security-audit)
+        "$ROOT/tools/scan-secrets" --worktree
+        "$ROOT/tools/scan-secrets" --staged
+        git -C "$ROOT" diff --check
+        git -C "$ROOT" diff --cached --check ;;
+    session-audit|research|benchmark|agent-retrospective|close-milestone|learn|teach|upgrade)
+        echo "${name}: guidance-only in this checkout"
+        echo "See docs/operations/ENGINEERING-WORKFLOWS.md and docs/operations/ENGINEERING-ADOPTION.md" ;;
+    *) echo "usage: tools/workflow <adopt-project|resume-project|project-reconcile|session-audit|branch-audit|worktree-audit|disk-audit|doctor|discover|skill-audit|research|benchmark|polish-audit|security-audit|agent-retrospective|close-milestone|learn|teach|upgrade>" >&2; exit 2 ;;
+esac

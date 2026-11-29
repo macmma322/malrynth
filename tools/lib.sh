@@ -71,6 +71,7 @@ readonly KERNEL_RUSTFLAGS LOADER_RUSTFLAGS
 
 # The exact strings the kernel emits. CI asserts on these and nothing else.
 readonly BOOT_OK_MARKER="MALRYNTH_M0_BOOT_OK"
+readonly M1A_OK_MARKER="MALRYNTH_M1A_MEMORY_OK"
 readonly BOOT_FAIL_MARKER="MALRYNTH_M0_BOOT_FAIL"
 
 if [[ -t 1 ]]; then
