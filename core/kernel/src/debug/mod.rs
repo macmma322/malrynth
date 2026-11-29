@@ -79,24 +79,45 @@ pub fn capture() -> Backtrace {
     let mut len = 0usize;
 
     let mut rbp: u64;
-    // SAFETY: reading RBP has no side effects and cannot violate any Rust invariant. The
-    // value is treated as untrusted below and every dereference is guarded.
+    let rsp: u64;
+    // SAFETY: reading RBP and RSP has no side effects and cannot violate any Rust invariant.
+    // Every dereference below is guarded against active mapped stack bounds.
     unsafe {
-        asm!("mov {}, rbp", out(reg) rbp, options(nomem, nostack, preserves_flags));
+        asm!(
+            "mov {rbp_out}, rbp",
+            "mov {rsp_out}, rsp",
+            rbp_out = out(reg) rbp,
+            rsp_out = out(reg) rsp,
+            options(nomem, nostack, preserves_flags),
+        );
     }
 
     let stop = loop {
         if len == MAX_FRAMES {
             break StopReason::Truncated;
         }
-        // A frame pointer must be non-null and 8-byte aligned. Anything else means we are
-        // no longer following a real frame chain.
+        // A frame pointer must be non-null, 8-byte aligned, and strictly within a mapped stack
+        // region (either M1C's published guarded kernel/IST1 stack bounds, or within
+        // `[rsp, rsp + MAX_FRAME_GAP]` during early pre-M1C bootstrap).
         if rbp == 0 || !rbp.is_multiple_of(8) {
             break if len == 0 {
                 StopReason::Implausible
             } else {
                 StopReason::ChainEnd
             };
+        }
+        let in_mapped_stack =
+            match crate::arch::x86_64::exceptions::check_post_vmem_frame_pointer(rbp) {
+                Some(valid) => valid,
+                None => {
+                    rbp >= rsp
+                        && rbp
+                            .checked_add(16)
+                            .is_some_and(|end| end - rsp <= MAX_FRAME_GAP)
+                }
+            };
+        if !in_mapped_stack {
+            break StopReason::Implausible;
         }
 
         // A standard x86-64 frame is [saved_rbp][return_address].

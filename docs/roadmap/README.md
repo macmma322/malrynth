@@ -7,7 +7,7 @@ on unstarted kernel work is a guess presented as a plan.
 |---|---|---|
 | [M0](M0.md) | Boot and diagnostics | **COMPLETE** |
 | [H0.5](H0.5.md) | Platform architecture foundation (checkpoint, no implementation) | **COMPLETE** |
-| [M1](M1.md) | Memory, paging, exceptions, interrupts, timers, SMP | NOT STARTED |
+| [M1](M1.md) | Memory, paging, exceptions, interrupts, timers, SMP | **IN PROGRESS** (`main`: M1A integrated; branch: M1B + M1C QEMU-verified; M1D–M1F pending) |
 | [M2](M2.md) | User mode, processes, threads, scheduler, syscalls | NOT STARTED |
 | [M3](M3.md) | Objects, handles, capabilities, IPC, shared memory | NOT STARTED |
 | [M4](M4.md) | ACPI, PCIe, IOMMU, device/driver management, core drivers | NOT STARTED |

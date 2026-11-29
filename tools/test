@@ -36,6 +36,10 @@ step() {
 step "engineering adoption" "${MALRYNTH_ROOT}/tools/check-adoption"
 step "engineering tool regressions" "${MALRYNTH_ROOT}/tests/test-engineering-tools.sh"
 step "stage-aware boot acceptance regressions" "${MALRYNTH_ROOT}/tests/test-boot-acceptance.sh"
+if command -v python3 >/dev/null 2>&1; then
+    step "cross-platform Python tooling unit tests" \
+        python3 -m unittest discover -s "${MALRYNTH_ROOT}/tests/windows-tooling"
+fi
 step "formatting"       cargo fmt --all -- --check
 step "lint (abi, host)" cargo clippy -p malrynth-abi --all-targets -- -D warnings
 step "lint (loader)"    env RUSTFLAGS="${LOADER_RUSTFLAGS}" \
@@ -62,6 +66,7 @@ if [[ "${SKIP_BOOT}" == "0" ]]; then
     done
     # The panic path never runs during a healthy boot, so it is exercised deliberately.
     step "panic path" "${MALRYNTH_ROOT}/tools/check-panic-path"
+    step "M1C controlled CPU & memory fault paths" "${MALRYNTH_ROOT}/tools/check-fault-path"
 
     # Reproducibility is a claim with a test, not a claim.
     step "reproducible build" "${MALRYNTH_ROOT}/tools/check-reproducible"

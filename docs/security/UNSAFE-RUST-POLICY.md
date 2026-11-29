@@ -21,7 +21,7 @@ operation.
 - `core/kernel/src/arch/**` — instructions, port I/O, CPU state
 - page-table and MMIO code (M1)
 - DMA buffer management (M4)
-- syscall and exception entry (M2)
+- syscall and exception entry (M1C/M2)
 - context switching (M2)
 - allocator internals (M1)
 - FFI boundaries
@@ -51,8 +51,10 @@ approved on skim.
 
 | Location | Purpose | Justification |
 |---|---|---|
-| `core/kernel/src/arch/x86_64/mod.rs` | `in`/`out`/`cli`/`hlt`, `CR3`/MSRs (M1B) | No safe expression for CPU instructions or control registers |
-| `core/kernel/src/serial/mod.rs` | UART register access; `static mut` COM1 | Single-threaded early boot; must work before locks exist |
+| `core/abi/src/lib.rs` | `BootInfo::validate_raw_header` (`read_unaligned` at `offset_of!`) | Validates wire header fields before constructing `&BootInfo` |
+| `core/kernel/src/arch/x86_64/mod.rs` | `in`/`out`/`cli`/`hlt`, `CPUID`, `CR0`/`CR2`/`CR3`/`CR4`/`IA32_EFER`, `.text.boot` trampoline | No safe expression for CPU instructions or control registers |
+| `core/kernel/src/arch/x86_64/exceptions.rs` | `LGDT`/`LTR`/`LIDT`/`SGDT`/`SIDT`/`STR`, segment reloads, exception-entry stubs, `#BP` self-test, stack-bounded frame walk, `fault-test` | Hardware descriptor registers, interrupt/exception ABI entry, and deliberate fault injection |
+| `core/kernel/src/serial/mod.rs` | 16550 UART port I/O (`COM1`, bounded TX poll, `const` handle) | Polled port I/O before locks exist; no `static mut` `&mut` aliasing on exception entry |
 | `core/kernel/src/memory_boot.rs` | Early `.bss` scratch slices, M1A metadata arena zeroing/slices | Single-threaded early boot before heap exists; bounds validated by `canonicalize` |
 | `core/kernel/src/framebuffer.rs` | Volatile MMIO pixel writes (`MmioPixelSink`) | MMIO device writes inside M1A-reserved framebuffer bounds |
 | `core/kernel/src/main.rs` | `.bss` zeroing; `BootInfo` deref; entry/trampoline handoff | Linker symbols and the loader contract |
@@ -66,9 +68,10 @@ bounds-checked little-endian extraction rather than by casting the buffer.
 
 ## Known M0 debts
 
-- `static mut COM1` is sound only while exactly one execution context exists. **It must
-  become a proper lock in M1 when SMP starts additional CPUs.** Recorded in-source and here
-  so it is not discovered by a race.
+- `COM1` UART port I/O is unsynchronized across multiple CPUs (`const SerialPort` avoids Rust
+  `&mut static` aliasing UB on single-CPU exception/interrupt re-entry, **but hardware port access
+  must acquire an IRQ-safe spinlock in M1F when SMP starts additional CPUs**). Recorded in-source
+  and here so it is not discovered by a race.
 
 ## Verification
 

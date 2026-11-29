@@ -54,8 +54,17 @@ const _: () = {
     assert!(size_of::<BpSelfTestResult>() == 0x90);
 };
 
+/// 128-byte-aligned wrapper around the 104-byte packed [`TaskStateSegment`].
+///
+/// Intel SDM Vol. 3A §8.2.1 requires avoiding a 4 KiB page boundary within the first 104 bytes of
+/// the TSS and recommends 16-byte base alignment. Because `4096 % 128 == 0` and `104 < 128`, any
+/// 128-byte-aligned `AlignedTss` slot is both 16-byte aligned and structurally incapable of
+/// crossing a 4 KiB page boundary.
+#[repr(C, align(128))]
+struct AlignedTss(TaskStateSegment);
+
 // Permanent higher-half `.bss` descriptor storage. Never placed on a stack frame.
-static mut TSS: TaskStateSegment = TaskStateSegment::new();
+static mut TSS: AlignedTss = AlignedTss(TaskStateSegment::new());
 static mut GDT: GlobalDescriptorTable = GlobalDescriptorTable::empty();
 static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable::new();
 
@@ -374,7 +383,7 @@ pub unsafe fn initialize_and_verify(
     IST1_STACK_TOP_ATOM.store(ist1_stack_top, Ordering::Relaxed);
 
     let (gdt_base, tss_base, idt_base) = {
-        let tss_ptr = &raw mut TSS;
+        let tss_ptr = (&raw mut TSS).cast::<TaskStateSegment>();
         let gdt_ptr = &raw mut GDT;
         let idt_ptr = &raw mut IDT;
 
@@ -389,18 +398,31 @@ pub unsafe fn initialize_and_verify(
             tss_ptr.write(tss);
 
             let tss_addr = tss_ptr as u64;
+            if !tss_addr.is_multiple_of(16)
+                || (tss_addr & !0xFFF)
+                    != ((tss_addr + (size_of::<TaskStateSegment>() as u64 - 1)) & !0xFFF)
+            {
+                return Err(ExceptionInitError::DescriptorReadbackMismatch);
+            }
             gdt_ptr.write(GlobalDescriptorTable::with_tss(tss_addr));
 
             let mut idt = InterruptDescriptorTable::new();
             let stubs = stub_addresses();
+            assert_eq!(
+                stubs.len(),
+                malrynth_kernel::exceptions::EXCEPTION_VECTOR_COUNT
+            );
             for (vec, &handler) in stubs.iter().enumerate() {
                 let ist = if vec == 8 { DOUBLE_FAULT_IST_INDEX } else { 0 };
                 let Some(gate) = IdtEntry::interrupt_gate(handler, KERNEL_CODE_SELECTOR, ist)
                 else {
                     return Err(ExceptionInitError::InvalidIdtGate);
                 };
-                // Cross-check stub metadata alignment at initialization time.
-                let _ = vector_has_hardware_error_code(vec as u8);
+                if malrynth_kernel::exceptions::exception_metadata(vec as u8).has_error_code
+                    != vector_has_hardware_error_code(vec as u8)
+                {
+                    return Err(ExceptionInitError::InvalidIdtGate);
+                }
                 idt.entries[vec] = gate;
             }
             let unexpected_addr = malrynth_exc_stub_unexpected as *const () as usize as u64;
@@ -427,16 +449,16 @@ pub unsafe fn initialize_and_verify(
         base: idt_base,
     };
 
-    // SAFETY: `gdtr` and `idtr` reference initialized `'static` higher-half descriptors,
-    // `KERNEL_CODE_SELECTOR` (`0x08`) is a valid 64-bit ring-0 code descriptor,
-    // `KERNEL_DATA_SELECTOR` (`0x10`) is a valid ring-0 data/stack descriptor, and
-    // `TSS_SELECTOR` (`0x18`) encodes the 104-byte available 64-bit TSS at `tss_base`.
+    // SAFETY: `gdtr` points to the initialized `'static` higher-half `GDT` (`null`, `code64`,
+    // `data`, 16-byte `tss`).
     unsafe {
         asm!(
             "lgdt [{gdtr}]",
             gdtr = in(reg) &gdtr,
         );
     }
+    // SAFETY: `0x08` (`KERNEL_CODE_SELECTOR`) is the valid 64-bit ring-0 code descriptor just
+    // loaded via `lgdt`; `retfq` reloads `CS` cleanly onto the next instruction (`2:`).
     unsafe {
         asm!(
             "push 0x08",
@@ -447,6 +469,8 @@ pub unsafe fn initialize_and_verify(
             out("rax") _,
         );
     }
+    // SAFETY: `0x10` (`KERNEL_DATA_SELECTOR`) is the valid ring-0 writable data/stack descriptor
+    // just loaded via `lgdt`.
     unsafe {
         asm!(
             "mov ax, 0x10",
@@ -458,6 +482,8 @@ pub unsafe fn initialize_and_verify(
             out("rax") _,
         );
     }
+    // SAFETY: `0x18` (`TSS_SELECTOR`) points to the 104-byte available 64-bit `TSS` in `GDT[3..=4]`
+    // with `IST1` initialized to the mapped guarded double-fault stack top.
     unsafe {
         asm!(
             "mov ax, 0x18",
@@ -465,6 +491,8 @@ pub unsafe fn initialize_and_verify(
             out("rax") _,
         );
     }
+    // SAFETY: `idtr` points to the initialized `'static` 256-entry `IDT` with valid ring-0
+    // interrupt gates targeting our audited `.text` assembly stubs.
     unsafe {
         asm!(
             "lidt [{idtr}]",
@@ -690,6 +718,25 @@ extern "sysv64" fn malrynth_exception_dispatch(frame: &mut ExceptionFrame) {
 
     println!("{BOOT_FAIL_MARKER}");
     halt_forever();
+}
+
+/// Returns whether `[rbp, rbp + 16)` lies on an active mapped kernel stack once M1C stack bounds
+/// have been published (`None` before M1C initialization).
+#[must_use]
+pub(crate) fn check_post_vmem_frame_pointer(rbp: u64) -> Option<bool> {
+    let boot_base = BOOT_STACK_BASE_ATOM.load(Ordering::Acquire);
+    let boot_top = BOOT_STACK_TOP_ATOM.load(Ordering::Acquire);
+    let ist1_top = IST1_STACK_TOP_ATOM.load(Ordering::Acquire);
+    if boot_base == 0 || boot_top == 0 || ist1_top == 0 {
+        return None;
+    }
+    Some(is_frame_pointer_on_mapped_stack(
+        rbp,
+        boot_base,
+        boot_top,
+        DOUBLE_FAULT_STACK_BASE,
+        ist1_top,
+    ))
 }
 
 /// Walks the saved `RBP` chain only while every frame pointer lies strictly inside a mapped

@@ -165,7 +165,10 @@ impl<'a> ElfImage<'a> {
             if (flags & PF_W) != 0 && (flags & PF_X) != 0 {
                 return Err(ElfError::WritableExecutableSegment);
             }
-            if mem_size > 0 && (vaddr & 0xFFF) != (paddr & 0xFFF) {
+            if mem_size == 0 {
+                return Err(ElfError::BadSegmentSize);
+            }
+            if (vaddr & 0xFFF) != (paddr & 0xFFF) {
                 return Err(ElfError::MisalignedSegmentOffset);
             }
             if file_size > mem_size {
@@ -435,6 +438,26 @@ mod tests {
         assert_eq!(
             entry_phys_address(&segments[..count], image.entry),
             Err(ElfError::EntryNotMapped)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_sized_pt_load_segment() {
+        let mut data = image();
+        put_u64(&mut data, 96, 0);
+        put_u64(&mut data, 104, 0);
+        let image = ElfImage::parse(&data).unwrap();
+        let mut segments = [LoadSegment {
+            vaddr: 0,
+            paddr: 0,
+            file_offset: 0,
+            file_size: 0,
+            mem_size: 0,
+            flags: 0,
+        }; 1];
+        assert_eq!(
+            image.load_segments(&mut segments),
+            Err(ElfError::BadSegmentSize)
         );
     }
 }

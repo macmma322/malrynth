@@ -10,7 +10,7 @@
 Per `docs/operations/ENGINEERING-POLICY.md` and Constitution §22, an engineering agent cannot grant `ACCEPTED` status to an ADR. The following choices in this proposal require founder sign-off:
 
 1. **Exact PML4 partition boundaries** (`256..384` direct map, `384..448` heap, `448..464` stacks, `464..480` explicit MMIO, `511` higher-half kernel image).
-2. **`BOOT_ABI_VERSION = 2` expansion** (`kernel_virt_base`, `KernelSegment` array, `BOOTSTRAP_IDENTITY_LIMIT = 4 GiB`, `KERNEL_BOOTSTRAP_MAX_SPAN = 2 MiB`) — allowed as `EXPERIMENTAL` pre-M3, subject to maintainer confirmation.
+2. **`BOOT_ABI_VERSION = 3` expansion** (`kernel_virt_base`, `KernelSegment` array, `BOOTSTRAP_IDENTITY_LIMIT = 4 GiB`, `KERNEL_BOOTSTRAP_MAX_SPAN = 2 MiB`, and explicit `u32` integer wire codes for `MemoryKind` and `PixelFormat` so malformed handoff bytes cannot construct invalid Rust enum discriminants prior to validation) — allowed as `EXPERIMENTAL` pre-M3, subject to maintainer confirmation.
 3. **Direct-map exclusion of `KernelImage` and dead UEFI loader allocations**, keeping only `Usable` + `AllocatorMetadata` (`RW-`) and `AcpiReclaimable` + exact `BootInfo` pages (`R--`) in the direct map so physical-frame W^X holds globally without writable aliases.
 4. **4-level paging (`CR4.LA57 == 0`) requirement in M1**, explicitly refusing 5-level-paged firmware handoffs until an LA57 transition ADR is scheduled.
 
@@ -75,7 +75,7 @@ Empirical verification on `rustc 1.97.1` confirmed that `x86_64-unknown-none` na
    `MemoryRegion[]`.
 2. `.text.boot` re-verifies `CR4.LA57 == 0` and `CPUID` `NX`, installs minimal 4-level bootstrap
    page tables (`0..4 GiB` identity + `KERNEL_VIRT_BASE..+2 MiB`), enables `IA32_EFER.NXE` and
-   `CR0.WP`, loads `CR3`, and **immediately switches `RSP` onto a Malrynth-owned 32 KiB `.bss.boot`
+   `CR0.WP`, loads `CR3`, and **immediately switches `RSP` onto a Malrynth-owned 64 KiB `.bss.boot`
    bootstrap stack below 4 GiB** so firmware stacks placed above 4 GiB on `>= 4 GiB` RAM machines
    never fault.
 3. `memory_boot::initialize` constrains `AllocatorMetadata` (`select_metadata_range_below`) and all
@@ -89,5 +89,5 @@ Empirical verification on `rustc 1.97.1` confirmed that `x86_64-unknown-none` na
 - **Positive:** Strict physical-frame W^X and read-only enforcement across all virtual aliases; safe
   on `>= 4 GiB` RAM hosts where UEFI places its boot stack above 4 GiB; `MAXPHYADDR`-safe on real
   silicon (e.g., 39-bit Haswell).
-- **Neutral:** `BOOT_ABI_VERSION = 2` (`EXPERIMENTAL` pre-M3).
+- **Neutral:** `BOOT_ABI_VERSION = 3` (`EXPERIMENTAL` pre-M3).
 - **Negative:** Requires future ADR work for 5-level paging (`LA57`) and PIE/KASLR relocation.

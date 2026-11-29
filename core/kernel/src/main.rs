@@ -206,12 +206,12 @@ pub unsafe extern "sysv64" fn kernel_main(boot_info_phys: u64) -> ! {
     // Read only the integer header fields before constructing a reference to the full wire
     // structure. The wire representation contains integer codes rather than Rust enums, so
     // malformed bytes cannot become invalid typed values during this validation step.
-    let magic = unsafe { core::ptr::read_unaligned(boot_info_phys as *const u64) };
-    let abi_version = unsafe { core::ptr::read_unaligned((boot_info_phys + 8) as *const u32) };
-    let struct_size = unsafe { core::ptr::read_unaligned((boot_info_phys + 12) as *const u32) };
-    if magic != malrynth_abi::BOOT_MAGIC
-        || abi_version != malrynth_abi::BOOT_ABI_VERSION
-        || struct_size as usize != size_of::<BootInfo>()
+    //
+    // SAFETY: `boot_info_phys..boot_info_phys + size_of::<BootInfo>()` was verified non-null,
+    // 8-byte aligned, and strictly below `BOOTSTRAP_IDENTITY_LIMIT` (`4 GiB`), which `.text.boot`
+    // identity-mapped before jumping to `kernel_main`.
+    if let Err((magic, abi_version, struct_size)) =
+        unsafe { BootInfo::validate_raw_header(boot_info_phys as *const u8) }
     {
         println!(
             "FATAL: boot info rejected (magic={:#018x} version={} size={})",
@@ -276,6 +276,9 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     // Install the owned descriptors before heap, allocator, or diagnostic work can fault after
     // the CR3 switch. The tables and guarded IST1 stack were mapped by M1B preparation.
     println!("M1C: installing descriptor tables");
+    // SAFETY: `CR3` has activated `ctx.pml4_phys` with `ctx.stack_top` (`64 KiB` guarded stack)
+    // and `ctx.ist1_stack_top` (`16 KiB` guarded double-fault stack) mapped `RW-` + `NX`, on the
+    // single bootstrap CPU with interrupts disabled.
     let exc_tables = match unsafe {
         arch::x86_64::exceptions::initialize_and_verify(ctx.stack_top, ctx.ist1_stack_top)
     } {
@@ -436,9 +439,6 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     );
     println!("MALRYNTH_M1B_VMEM_OK");
 
-    // SAFETY: `CR3` has activated `ctx.pml4_phys` with `ctx.stack_top` (`64 KiB` guarded stack)
-    // and `ctx.ist1_stack_top` (`16 KiB` guarded double-fault stack) mapped `RW-` + `NX`, on the
-    // single bootstrap CPU with interrupts disabled.
     println!("M1C exception handling:");
     println!(
         "  gdt={:#018x} tss={:#018x} idt={:#018x} (256 gates)",
@@ -594,9 +594,16 @@ unsafe fn zero_bss() {
     }
 }
 
+static PANIC_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
-    let backtrace = debug::capture();
+    if PANIC_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        println!();
+        println!("KERNEL PANIC (NESTED)");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
 
     println!();
     println!("KERNEL PANIC");
@@ -609,6 +616,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         );
     }
     println!("  {}", info.message());
+
+    let backtrace = debug::capture();
 
     if let Some(mapped) = claim_fatal_framebuffer() {
         let loc = info.location().map(|l| (l.file(), l.line(), l.column()));

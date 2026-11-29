@@ -383,11 +383,12 @@ pub fn validate_kernel_segments(
 
     let mut boot_phys_ranges = [(0u64, 0u64); MAX_KERNEL_SEGMENTS];
     let mut boot_count = 0usize;
+    let mut high_phys_base: Option<u64> = None;
     let mut count = 0usize;
 
     for seg in segments {
         if seg.mem_size == 0 {
-            continue;
+            return Err(PagingError::InvalidKernelSegment);
         }
         let perms = MappingPermissions::from_elf_flags(seg.flags)?;
         if (seg.virt_addr & 0xFFF) != (seg.phys_addr & 0xFFF) {
@@ -408,12 +409,26 @@ pub fn validate_kernel_segments(
             .ok_or(PagingError::InvalidPhysicalAddress)?;
 
         if seg.virt_addr < KERNEL_VIRT_BASE {
-            // Temporary physical `.boot` / `.boot.bss` segment: record its physical pages so we
-            // prove no higher-half segment aliases temporary bootstrap pages, and omit from `out`
-            // so temporary boot mappings do not survive CR3 switch.
+            if seg.virt_addr != seg.phys_addr {
+                return Err(PagingError::InvalidKernelSegment);
+            }
+            // Temporary identity-mapped `.boot` / `.boot.bss` segment: record its physical pages
+            // so we prove no higher-half segment aliases temporary bootstrap pages, and omit from
+            // `out` so temporary boot mappings do not survive CR3 switch.
             boot_phys_ranges[boot_count] = (phys_start.as_u64(), phys_end.as_u64());
             boot_count += 1;
             continue;
+        }
+
+        let virt_off = seg.virt_addr - KERNEL_VIRT_BASE;
+        let inferred_high_base = seg
+            .phys_addr
+            .checked_sub(virt_off)
+            .ok_or(PagingError::InvalidKernelSegment)?;
+        match high_phys_base {
+            None => high_phys_base = Some(inferred_high_base),
+            Some(expected) if expected == inferred_high_base => {}
+            Some(_) => return Err(PagingError::InvalidKernelSegment),
         }
 
         let virt_end_raw = seg
@@ -1865,5 +1880,53 @@ mod tests {
         assert_eq!(t2.as_u64(), 0x0220_0000);
         let leaves: Vec<_> = [t0, t1, t2].into_iter().collect();
         assert_eq!(leaves.len(), 3);
+    }
+
+    #[test]
+    fn segment_validation_rejects_non_identity_boot_or_nonlinear_higher_half() {
+        let mut out = [ValidatedSegment::EMPTY; MAX_KERNEL_SEGMENTS];
+        // Non-identity segment below KERNEL_VIRT_BASE must fail instead of being silently dropped.
+        let bad_boot = [
+            KernelSegment {
+                virt_addr: DIRECT_MAP_BASE + 0x1000_0000,
+                phys_addr: 0x1000_0000,
+                mem_size: 0x1000,
+                flags: malrynth_abi::SEG_FLAG_READ,
+                _reserved: 0,
+            },
+            KernelSegment {
+                virt_addr: KERNEL_VIRT_BASE,
+                phys_addr: 0x1000_1000,
+                mem_size: 0x1000,
+                flags: malrynth_abi::SEG_FLAG_READ | malrynth_abi::SEG_FLAG_EXEC,
+                _reserved: 0,
+            },
+        ];
+        assert_eq!(
+            validate_kernel_segments(&bad_boot, 0x1000_0000, 0x2000, &mut out),
+            Err(PagingError::InvalidKernelSegment)
+        );
+
+        // Nonlinear higher-half `vaddr - paddr` delta across segments must fail.
+        let bad_delta = [
+            KernelSegment {
+                virt_addr: KERNEL_VIRT_BASE,
+                phys_addr: 0x1000_0000,
+                mem_size: 0x1000,
+                flags: malrynth_abi::SEG_FLAG_READ | malrynth_abi::SEG_FLAG_EXEC,
+                _reserved: 0,
+            },
+            KernelSegment {
+                virt_addr: KERNEL_VIRT_BASE + 0x2000,
+                phys_addr: 0x1000_1000,
+                mem_size: 0x1000,
+                flags: malrynth_abi::SEG_FLAG_READ,
+                _reserved: 0,
+            },
+        ];
+        assert_eq!(
+            validate_kernel_segments(&bad_delta, 0x1000_0000, 0x2000, &mut out),
+            Err(PagingError::InvalidKernelSegment)
+        );
     }
 }

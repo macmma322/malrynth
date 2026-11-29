@@ -1,7 +1,9 @@
 # Malrynth System Overview
 
-**Status:** PROPOSED (architecture). Implemented through M0 boot and M1A physical-memory
-ownership; M1B paging and higher milestones remain unimplemented.
+**Status:** PROPOSED (architecture). Integrated on `main` through M0 boot and M1A physical-memory
+ownership; M1B higher-half virtual memory, GOP MMIO diagnostics, and M1C exception handling are
+implemented and QEMU-verified on the `feature/m1c-hardware-readiness` candidate branch (pending
+maintainer merge and ADR-0007 sign-off); M1D+ and higher milestones remain unimplemented.
 
 ## What Malrynth is
 
@@ -11,9 +13,9 @@ distribution, a Linux fork, or a desktop environment.
 ```
         firmware (UEFI today)
               |
-        Malrynth Boot            <- implemented (M0)
+        Malrynth Boot            <- implemented (M0 + ABI v3 / W^X ELF64 checks)
               |
-        MALRYNTH KERNEL          <- implemented (M0 entry + diagnostics, M1A physical memory)
+        MALRYNTH KERNEL          <- main: M0 + M1A; branch: + M1B paging/heap/MMIO + M1C exceptions
               |
         Malrynth system services <- M2-M5
               |
@@ -61,19 +63,27 @@ architecture-specific code is confined behind `core/kernel/src/arch/`, so ARM64 
 additive change rather than a rewrite. `arch/mod.rs` enforces this with a `compile_error!`
 on unsupported targets rather than a silent stub.
 
-## Current state (M1A integrated, M1B next)
+## Current state (M1A integrated on `main`; M1B + M1C verified in QEMU on candidate branch)
 
-Implemented and verified:
+Implemented and verified in QEMU on this branch:
 
-- A UEFI loader that reads, validates and places an ELF64 kernel image.
-- A versioned, `#[repr(C)]` handoff ABI with layout assertions under test.
+- A UEFI loader (`malboot`) that reads, validates, and places a static `ET_EXEC` ELF64 kernel
+  image with checked bounds, segment W^X enforcement, `< 4 GiB` bootstrap placement, and
+  executable file-backed entry verification.
+- A versioned, `#[repr(C)]` handoff ABI (`BOOT_ABI_VERSION = 3`, `EXPERIMENTAL` pre-M3) with
+  checked integer wire codes and header validation prior to dereferencing `BootInfo`.
 - `ExitBootServices`, transferring the machine from firmware to Malrynth.
-- A kernel entry point that validates the handoff, canonicalizes and takes ownership of the
-  physical memory map via a deterministic bitmap allocator (M1A), reports the framebuffer, and
-  emits diagnostics over a 16550 UART.
-- A deterministic QEMU boot test asserting both M0 and M1A success markers, with verified
-  failure detection.
+- M1A canonical physical-memory ownership and deterministic two-bitmap frame allocation.
+- M1B higher-half kernel transition (`0xFFFF_FFFF_8000_0000`), Malrynth-owned 4-level page
+  tables, cross-alias physical W^X enforcement, RAM-only physical direct map (ADR-0006),
+  guarded stacks, bounded kernel heap (`alloc`), and explicit `WriteThrough` MMIO GOP console
+  (ADR-0007 `PROPOSED`).
+- M1C owned `GDT`, 64-bit `TSS` with guarded `IST1` double-fault stack, 256-entry `IDT`,
+  `#BP` (`int3` → `iretq`) register-preservation self-test, and 10-case controlled CPU/memory
+  fault diagnostics.
+- Deterministic QEMU boot, panic-path, fault-suite, and reproducibility checks on Linux plus
+  Windows GitHub Actions CI build/tooling checks. Physical bare-metal verification remains pending.
 
-Not implemented, and not pretended to be: page tables and virtual memory (M1B), exceptions,
-interrupts, timers, SMP, user mode, processes, scheduling, syscalls, capabilities, IPC,
-drivers, filesystems, networking, graphics, and every application.
+Not implemented, and not pretended to be: local APIC, external interrupt routing, timers (M1D),
+ACPI MADT discovery (M1E), SMP (M1F), user mode, processes, scheduling, syscalls, capabilities,
+IPC, drivers, filesystems, networking, general graphics, and every application.

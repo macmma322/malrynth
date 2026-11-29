@@ -13,6 +13,11 @@ restore() {
 }
 trap restore EXIT
 
+if [[ ! -f "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI" ]]; then
+    info "building baseline ESP before fault-path suite"
+    "${MALRYNTH_ROOT}/tools/build" >/dev/null
+fi
+
 failures=0
 for case_name in "${CASES[@]}"; do
     info "building fault-test case ${case_name}"
@@ -26,7 +31,33 @@ for case_name in "${CASES[@]}"; do
     log="${BUILD_DIR}/serial.log"
     clean="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${log}")"
     expected_vector=14
+    expected_pf_line=""
+    expected_cr2_prefix=""
     case "${case_name}" in
+        unmapped)
+            expected_pf_line="  page_fault: cause=NON_PRESENT_PAGE access=READ mode=SUPERVISOR rsvd=false"
+            expected_cr2_prefix="  cr2: 0xfffff40000001000"
+            ;;
+        guard-page)
+            expected_pf_line="  page_fault: cause=NON_PRESENT_PAGE access=WRITE mode=SUPERVISOR rsvd=false"
+            expected_cr2_prefix="  cr2: 0xffffe00000003ff8"
+            ;;
+        ro-write)
+            expected_pf_line="  page_fault: cause=PROTECTION_VIOLATION access=WRITE mode=SUPERVISOR rsvd=false"
+            expected_cr2_prefix="  cr2: 0xffffffff80"
+            ;;
+        text-write)
+            expected_pf_line="  page_fault: cause=PROTECTION_VIOLATION access=WRITE mode=SUPERVISOR rsvd=false"
+            expected_cr2_prefix="  cr2: 0xffffffff80"
+            ;;
+        exec-alias)
+            expected_pf_line="  page_fault: cause=NON_PRESENT_PAGE access=WRITE mode=SUPERVISOR rsvd=false"
+            expected_cr2_prefix="  cr2: 0xffff800010"
+            ;;
+        nx-exec)
+            expected_pf_line="  page_fault: cause=PROTECTION_VIOLATION access=INSTRUCTION_FETCH mode=SUPERVISOR rsvd=false"
+            expected_cr2_prefix="  cr2: 0xffffe000000"
+            ;;
         invalid-opcode) expected_vector=6 ;;
         divide-error) expected_vector=0 ;;
         general-protection) expected_vector=13 ;;
@@ -36,11 +67,57 @@ for case_name in "${CASES[@]}"; do
     for marker in "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${BOOT_FAIL_MARKER}"; do
         if grep -qxF "${marker}" <<< "${clean}"; then ok "${case_name}: ${marker}"; else fail "${case_name}: missing ${marker}"; case_ok=0; fi
     done
-    if grep -q '^EXCEPTION FAULT' <<< "${clean}" \
-        && grep -q "^  vector: ${expected_vector} " <<< "${clean}"; then
-        ok "${case_name}: vector ${expected_vector} handled"
+    if grep -qxF "fault-test: injecting case '${case_name}'" <<< "${clean}"; then
+        ok "${case_name}: explicit fault injection reached"
     else
-        fail "${case_name}: expected vector ${expected_vector}"; case_ok=0
+        fail "${case_name}: fault occurred before reaching target injection '${case_name}'"
+        case_ok=0
+    fi
+    if grep -q '^EXCEPTION FAULT (NESTED)' <<< "${clean}"; then
+        fail "${case_name}: nested exception occurred inside fault handler"
+        case_ok=0
+    fi
+    exc_count="$(grep -cxF 'EXCEPTION FAULT' <<< "${clean}" || true)"
+    if [[ "${exc_count}" == "1" ]] \
+        && grep -q "^  vector: ${expected_vector} " <<< "${clean}"; then
+        ok "${case_name}: vector ${expected_vector} handled cleanly (non-nested)"
+    else
+        fail "${case_name}: expected single EXCEPTION FAULT with vector ${expected_vector} (saw count=${exc_count})"
+        case_ok=0
+    fi
+    if [[ -n "${expected_pf_line}" ]]; then
+        if grep -qxF "${expected_pf_line}" <<< "${clean}"; then
+            ok "${case_name}: exact #PF classification verified"
+        else
+            fail "${case_name}: missing '${expected_pf_line}'"; case_ok=0
+        fi
+    fi
+    if [[ -n "${expected_cr2_prefix}" ]]; then
+        if grep -q "^${expected_cr2_prefix}" <<< "${clean}"; then
+            ok "${case_name}: CR2 address verified"
+        else
+            fail "${case_name}: missing CR2 prefix '${expected_cr2_prefix}'"; case_ok=0
+        fi
+    fi
+    if [[ "${case_name}" == "double-fault" ]]; then
+        if python3 - "${clean}" <<'PY'
+import re, sys
+text = sys.argv[1]
+m = re.search(r"handler_rsp:\s+(0x[0-9a-fA-F]+)", text)
+err_m = re.search(r"error_code:\s+(0x[0-9a-fA-F]+)", text)
+if not m or not err_m:
+    sys.exit(1)
+rsp = int(m.group(1), 16)
+err = int(err_m.group(1), 16)
+# Dedicated guarded IST1 double-fault stack: 0xffffe00000018000 .. 0xffffe0000001c000
+sys.exit(0 if (0xFFFF_E000_0001_8000 <= rsp <= 0xFFFF_E000_0001_C000 and err == 0) else 1)
+PY
+        then
+            ok "${case_name}: IST1 handler_rsp and error_code=0 verified"
+        else
+            fail "${case_name}: double-fault did not execute on IST1 stack with error_code=0"
+            case_ok=0
+        fi
     fi
     if grep -qxF "${BOOT_OK_MARKER}" <<< "${clean}"; then
         fail "${case_name}: success marker emitted"; case_ok=0

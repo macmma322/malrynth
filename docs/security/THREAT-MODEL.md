@@ -1,10 +1,12 @@
 # Malrynth Threat Model
 
 **Status:** DRAFT. Revised every milestone.
-**Scope of *current* validity:** M0 boot and M1A physical-memory ownership (with M1B virtual-memory
-mitigations specified in ADR-0007 and `docs/architecture/MEMORY-MODEL.md`). Most mitigations
-below remain PLANNED and explicitly labelled as such. **Malrynth currently mitigates only boot
-handoff validation, physical ownership reservation, and kernel memory-layout invariants under M1.**
+**Scope of *current* validity:** M0 boot and M1A physical-memory ownership on `main`; M1B
+virtual-memory protections and M1C exception/fault containment (`GDT`/`TSS`/`IST1`/`IDT`) on the
+QEMU-verified `feature/m1c-hardware-readiness` candidate branch (ADR-0007 `PROPOSED` and
+`docs/architecture/MEMORY-MODEL.md`). Most mitigations below remain PLANNED and explicitly labelled
+as such. **Malrynth currently mitigates only boot handoff validation, physical ownership
+reservation, kernel memory-layout invariants, and ring-0 CPU exception containment under M1.**
 
 ## Assets
 

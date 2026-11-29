@@ -40,7 +40,7 @@ capability-backed `AddressSpace` / `MemoryObject` management (M3):
 5. **Guarded stacks:** Every mapped boot and IST exception stack is bracketed by unmapped guard
    pages (`PRESENT = 0`) below and above so stack overflow or underflow traps with a page fault.
 6. **Pre-`CR3` independence from UEFI stack placement:** `.text.boot` switches onto a dedicated
-   32 KiB `.bss.boot` stack below 4 GiB immediately upon loading bootstrap `CR3`, and constrains
+   64 KiB `.bss.boot` stack below 4 GiB immediately upon loading bootstrap `CR3`, and constrains
    early metadata and page-table allocations below `BOOTSTRAP_IDENTITY_LIMIT` (`4 GiB`).
 
 ## Kernel heap (`alloc`) bootstrap

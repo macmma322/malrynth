@@ -6,10 +6,16 @@
 
 use core::arch::{asm, global_asm};
 
+#[cfg(target_feature = "sse")]
+compile_error!(
+    "Malrynth x86-64 kernel must compile with soft-float / -sse so exception and interrupt \
+     handlers cannot emit XMM instructions without saving extended SIMD state."
+);
+
 /// M1C GDT, TSS (`IST1`), 256-entry IDT, exception entry stubs, and fault injection.
 pub mod exceptions;
 
-// Physical entry stub (`.text.boot`) + 9-page bootstrap table arena + 32 KiB dedicated
+// Physical entry stub (`.text.boot`) + 9-page bootstrap table arena + 64 KiB dedicated
 // bootstrap stack (`.bss.boot`).
 //
 // Pre-CR3 guarantees enforced here rather than assumed from firmware:
@@ -17,7 +23,7 @@ pub mod exceptions;
 //    writing `IA32_EFER` or `CR3` (halting deterministically if violated).
 // 2. Builds minimal 4-level bootstrap page tables (`0..4 GiB` identity via 2 MiB pages, and
 //    `0xFFFF_FFFF_8000_0000..+2 MiB` -> `__kernel_phys_base` via 4 KiB pages).
-// 3. Switches `RSP` onto a Malrynth-owned 32 KiB `.bss.boot` stack below 4 GiB immediately
+// 3. Switches `RSP` onto a Malrynth-owned 64 KiB `.bss.boot` stack below 4 GiB immediately
 //    after loading `CR3`, so firmware stacks placed above 4 GiB on >= 4 GiB RAM machines never
 //    page-fault on entry to `kernel_main`.
 global_asm!(
@@ -115,8 +121,13 @@ _start:
     or rax, (1 << 16)
     mov cr0, rax
 
-    /* Activate bootstrap page tables and immediately switch onto the owned <4 GiB bootstrap
+    /* Clear CR4.PGE (bit 7) so loading CR3 flushes any inherited UEFI global (G=1) TLB entries,
+     * then activate bootstrap page tables and immediately switch onto the owned <4 GiB bootstrap
      * stack with SysV AMD64 entry alignment ((RSP + 8) % 16 == 0) and null frame terminator. */
+    mov rax, cr4
+    btr rax, 7
+    mov cr4, rax
+
     lea rax, [rip + __boot_pml4]
     mov cr3, rax
 

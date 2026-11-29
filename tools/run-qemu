@@ -13,7 +13,8 @@
 # Usage:
 #   tools/run-qemu [--timeout SECONDS] [--stage M0|M1A|M1B|M1C] [--memory-mib MIB]
 #                  [--cpu MODEL] [--smp N] [--drive-image IMG] [--screendump PPM]
-#                  [--serial-log PATH] [--interactive] [--quiet] [-- <custom-cmd>...]
+#                  [--serial-log PATH] [--display BACKEND] [--print-args]
+#                  [--interactive] [--quiet] [-- <custom-cmd>...]
 
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -25,6 +26,8 @@ SMP_COUNT=1
 DRIVE_IMAGE=""
 SCREENDUMP_PATH=""
 SERIAL_OVERRIDE=""
+DISPLAY_BACKEND=""
+PRINT_ARGS=0
 INTERACTIVE=0
 QUIET=0
 CUSTOM_CMD=()
@@ -39,9 +42,11 @@ while [[ $# -gt 0 ]]; do
         --drive-image) DRIVE_IMAGE="$2"; shift 2 ;;
         --screendump) SCREENDUMP_PATH="$2"; shift 2 ;;
         --serial-log) SERIAL_OVERRIDE="$2"; shift 2 ;;
+        --display) DISPLAY_BACKEND="$2"; shift 2 ;;
+        --print-args) PRINT_ARGS=1; shift ;;
         --interactive) INTERACTIVE=1; shift ;;
         --quiet) QUIET=1; shift ;;
-        -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
         --) shift; CUSTOM_CMD=("$@"); break ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -57,12 +62,16 @@ stage_required_markers "${STAGE}" >/dev/null \
     || die "smp must be a positive integer: ${SMP_COUNT}"
 
 mkdir -p "${BUILD_DIR}"
-RUN_DIR="$(mktemp -d "${BUILD_DIR}/qemu-run.XXXXXX")"
+RUN_DIR=""
+QMP_SOCK=""
 SERIAL_LOG="${SERIAL_OVERRIDE:-${BUILD_DIR}/serial.log}"
-VARS_COPY="${RUN_DIR}/OVMF_VARS.fd"
-QMP_SOCK="${RUN_DIR}/qmp.sock"
-mkdir -p "$(dirname -- "${SERIAL_LOG}")"
-: > "${SERIAL_LOG}"
+if [[ "${INTERACTIVE}" == "1" ]]; then
+    VARS_COPY="${BUILD_DIR}/OVMF_VARS.fd"
+else
+    RUN_DIR="$(mktemp -d "${BUILD_DIR}/qemu-run.XXXXXX")"
+    VARS_COPY="${RUN_DIR}/OVMF_VARS.fd"
+    QMP_SOCK="${RUN_DIR}/qmp.sock"
+fi
 
 QEMU_PID=""
 cleanup() {
@@ -74,7 +83,9 @@ cleanup() {
         done
         kill -KILL "${QEMU_PID}" 2>/dev/null || true
     fi
-    rm -rf "${RUN_DIR}" 2>/dev/null || true
+    if [[ -n "${RUN_DIR}" ]]; then
+        rm -rf "${RUN_DIR}" 2>/dev/null || true
+    fi
 }
 trap cleanup EXIT INT TERM
 
@@ -96,7 +107,13 @@ if (( ${#CUSTOM_CMD[@]} == 0 )); then
         || die "OVMF firmware not found. Install the 'ovmf' package (Debian/Ubuntu) or
         'edk2-ovmf' (Fedora/Arch). tools/doctor lists the paths probed."
 
-    cp -f "${OVMF_VARS}" "${VARS_COPY}"
+    if [[ -n "${DISPLAY_BACKEND}" ]]; then
+        EFFECTIVE_DISPLAY="${DISPLAY_BACKEND}"
+    elif [[ "${INTERACTIVE}" == "1" && ( -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ) ]]; then
+        EFFECTIVE_DISPLAY="default"
+    else
+        EFFECTIVE_DISPLAY="none"
+    fi
 
     QEMU_ARGS=(
         -machine q35
@@ -106,28 +123,47 @@ if (( ${#CUSTOM_CMD[@]} == 0 )); then
         -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}"
         -drive "if=pflash,format=raw,file=${VARS_COPY}"
         -drive "${DRIVE_SPEC}"
-        -display none
+        -display "${EFFECTIVE_DISPLAY}"
         -net none
         -no-reboot
     )
-    if [[ -n "${SCREENDUMP_PATH}" ]]; then
+    if [[ -n "${SCREENDUMP_PATH}" && -n "${QMP_SOCK}" ]]; then
         mkdir -p "$(dirname -- "${SCREENDUMP_PATH}")"
         QEMU_ARGS+=(-qmp "unix:${QMP_SOCK},server=on,wait=off")
     fi
 
     if [[ "${INTERACTIVE}" == "1" ]]; then
-        info "starting QEMU interactively (Ctrl-A X to quit)"
-        rm -rf "${RUN_DIR}" 2>/dev/null || true
-        cp -f "${OVMF_VARS}" "${BUILD_DIR}/OVMF_VARS.fd"
-        QEMU_ARGS[11]="if=pflash,format=raw,file=${BUILD_DIR}/OVMF_VARS.fd"
-        exec qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial mon:stdio
+        SERIAL_ARG="mon:stdio"
+    else
+        SERIAL_ARG="file:${SERIAL_LOG}"
     fi
 
+    if [[ "${PRINT_ARGS}" == "1" ]]; then
+        printf '%s\n' "qemu-system-x86_64" "${QEMU_ARGS[@]}" "-serial" "${SERIAL_ARG}"
+        exit 0
+    fi
+
+    cp -f "${OVMF_VARS}" "${VARS_COPY}"
+
+    if [[ "${INTERACTIVE}" == "1" ]]; then
+        info "starting QEMU interactively (display=${EFFECTIVE_DISPLAY}; Ctrl-A X to quit)"
+        exec qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "${SERIAL_ARG}"
+    fi
+
+    mkdir -p "$(dirname -- "${SERIAL_LOG}")"
+    : > "${SERIAL_LOG}"
+
     info "booting Malrynth (${STAGE}, ${MEMORY_MIB} MiB, cpu=${CPU_MODEL}, smp=${SMP_COUNT}, timeout=${TIMEOUT}s)"
-    qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "file:${SERIAL_LOG}" \
+    qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "${SERIAL_ARG}" \
         >"${BUILD_DIR}/qemu.stderr" 2>&1 &
     QEMU_PID=$!
 else
+    if [[ "${PRINT_ARGS}" == "1" ]]; then
+        printf '%s\n' "${CUSTOM_CMD[@]}"
+        exit 0
+    fi
+    mkdir -p "$(dirname -- "${SERIAL_LOG}")"
+    : > "${SERIAL_LOG}"
     info "running custom boot supervisor command (${STAGE}, timeout=${TIMEOUT}s)"
     "${CUSTOM_CMD[@]}" >"${BUILD_DIR}/qemu.stderr" 2>&1 &
     QEMU_PID=$!
@@ -216,7 +252,7 @@ if [[ "${QUIET}" != "1" ]]; then
     echo "-------------------------"
 fi
 
-required_list="$(stage_required_markers "${STAGE}" | paste -sd ', ' -)"
+required_list="$(stage_required_markers "${STAGE}" | paste -sd ',' - | sed 's/,/, /g')"
 case "${result}" in
     ok)
         ok "boot succeeded (${STAGE}): observed ${required_list}"

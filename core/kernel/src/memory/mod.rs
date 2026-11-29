@@ -18,6 +18,7 @@ pub use paging::{
     PagingError, PhysicalAliasRun, ValidatedSegment, validate_kernel_segments,
 };
 pub use physical::{
-    Accounting, BitmapAllocator, CanonicalRegion, FreeError, MapError, OwnershipKind, RawRegion,
-    canonicalize, metadata_frames_required, select_metadata_range, select_metadata_range_below,
+    Accounting, BitmapAllocator, CanonicalRegion, FreeError, MAX_RAW_REGIONS, MapError,
+    OwnershipKind, RawRegion, canonicalize, metadata_frames_required, select_metadata_range,
+    select_metadata_range_below,
 };

@@ -56,6 +56,12 @@ pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
 /// Upper bound on `PT_LOAD` segment descriptors recorded in [`BootInfo`].
 pub const MAX_KERNEL_SEGMENTS: usize = 16;
 
+/// Upper bound on normalised firmware memory regions passed in [`BootInfo::regions_phys`].
+///
+/// Sized at 512 entries (`12 KiB`) so desktop/workstation UEFI firmware maps with 250–450
+/// descriptors fit without truncation while preserving pre-`ExitBootServices` churn headroom.
+pub const MAX_FIRMWARE_MEMORY_REGIONS: usize = 512;
+
 /// ELF `PF_X` permission flag: segment is executable.
 pub const SEG_FLAG_EXEC: u32 = 1 << 0;
 /// ELF `PF_W` permission flag: segment is writable.
@@ -254,6 +260,43 @@ impl BootInfo {
             && self.abi_version == BOOT_ABI_VERSION
             && self.struct_size as usize == core::mem::size_of::<Self>()
     }
+
+    /// Validates the fixed-width integer header fields (`magic`, `abi_version`, `struct_size`)
+    /// directly from a raw pointer using exact `offset_of!` offsets before constructing a
+    /// `&BootInfo` reference.
+    ///
+    /// # Safety
+    ///
+    /// `raw_ptr` must be non-null and point to at least `size_of::<BootInfo>()` readable mapped
+    /// bytes. Alignment is not required for the header check itself, though callers must verify
+    /// `align_of::<BootInfo>()` before forming `&BootInfo`.
+    pub unsafe fn validate_raw_header(raw_ptr: *const u8) -> Result<(), (u64, u32, u32)> {
+        // SAFETY: caller guarantees `raw_ptr..raw_ptr + size_of::<BootInfo>()` is readable;
+        // `read_unaligned` reads primitive integers at exact `#[repr(C)]` field offsets.
+        let (magic, abi_version, struct_size) = unsafe {
+            let magic = raw_ptr
+                .add(core::mem::offset_of!(Self, magic))
+                .cast::<u64>()
+                .read_unaligned();
+            let abi_version = raw_ptr
+                .add(core::mem::offset_of!(Self, abi_version))
+                .cast::<u32>()
+                .read_unaligned();
+            let struct_size = raw_ptr
+                .add(core::mem::offset_of!(Self, struct_size))
+                .cast::<u32>()
+                .read_unaligned();
+            (magic, abi_version, struct_size)
+        };
+        if magic == BOOT_MAGIC
+            && abi_version == BOOT_ABI_VERSION
+            && struct_size as usize == core::mem::size_of::<Self>()
+        {
+            Ok(())
+        } else {
+            Err((magic, abi_version, struct_size))
+        }
+    }
 }
 
 /// The signature of the Malrynth kernel entry point.
@@ -300,6 +343,21 @@ mod tests {
         let mut bi = zeroed_boot_info();
         bi.abi_version = BOOT_ABI_VERSION + 1;
         assert!(!bi.is_valid());
+        // SAFETY: `&bi` points to a complete initialized `BootInfo` on the host stack.
+        assert_eq!(
+            unsafe { BootInfo::validate_raw_header((&raw const bi).cast::<u8>()) },
+            Err((
+                BOOT_MAGIC,
+                BOOT_ABI_VERSION + 1,
+                core::mem::size_of::<BootInfo>() as u32
+            ))
+        );
+        bi.abi_version = BOOT_ABI_VERSION;
+        // SAFETY: `&bi` points to a complete initialized `BootInfo` on the host stack.
+        assert_eq!(
+            unsafe { BootInfo::validate_raw_header((&raw const bi).cast::<u8>()) },
+            Ok(())
+        );
     }
 
     #[test]

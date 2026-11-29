@@ -4,21 +4,21 @@
 use crate::println;
 use core::mem::{align_of, size_of};
 use malrynth_abi::{
-    BOOTSTRAP_IDENTITY_LIMIT, BootInfo, MAX_KERNEL_SEGMENTS, MemoryKind, MemoryRegion,
+    BOOTSTRAP_IDENTITY_LIMIT, BootInfo, MAX_FIRMWARE_MEMORY_REGIONS, MAX_KERNEL_SEGMENTS,
+    MemoryKind, MemoryRegion,
 };
 use malrynth_kernel::framebuffer::{FramebufferError, MappedFramebuffer, ReservedFramebuffer};
 use malrynth_kernel::memory::{
     Accounting, AddressSpace, BitmapAllocator, CanonicalRegion, DOUBLE_FAULT_STACK_BASE,
     DOUBLE_FAULT_STACK_SIZE, DirectMapTable, FrameRange, FrameSource, KERNEL_HEAP_BASE,
     KERNEL_HEAP_INITIAL_SIZE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_SIZE, KERNEL_STACK_WINDOW_BASE,
-    MapError, MappingPermissions, OwnershipKind, PAGE_SIZE, PageTable, PageTableMemory,
-    PagingError, PhysicalAddress, PhysicalAliasRun, PhysicalFrame, RawRegion, ValidatedSegment,
-    VirtualAddress, canonicalize, metadata_frames_required, select_metadata_range_below,
-    validate_kernel_segments,
+    MAX_RAW_REGIONS, MapError, MappingPermissions, OwnershipKind, PAGE_SIZE, PageTable,
+    PageTableMemory, PagingError, PhysicalAddress, PhysicalAliasRun, PhysicalFrame, RawRegion,
+    ValidatedSegment, VirtualAddress, canonicalize, metadata_frames_required,
+    select_metadata_range_below, validate_kernel_segments,
 };
 
-const MAX_FIRMWARE_REGIONS: usize = 256;
-const MAX_RAW_REGIONS: usize = 262;
+const MAX_FIRMWARE_REGIONS: usize = MAX_FIRMWARE_MEMORY_REGIONS;
 const MAX_ENDPOINTS: usize = MAX_RAW_REGIONS * 2;
 const MAX_CANONICAL_REGIONS: usize = MAX_ENDPOINTS;
 const MAX_ALIAS_RUNS: usize = 1024;
@@ -217,6 +217,12 @@ pub(crate) fn initialize(
     raw[raw_count] = RawRegion {
         start: boot_info_phys,
         len: size_of::<BootInfo>() as u64,
+        kind: OwnershipKind::BootInfo,
+    };
+    raw_count += 1;
+    raw[raw_count] = RawRegion {
+        start: info.regions_phys,
+        len: region_bytes as u64,
         kind: OwnershipKind::BootInfo,
     };
     raw_count += 1;

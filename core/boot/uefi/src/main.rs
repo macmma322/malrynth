@@ -27,6 +27,7 @@
 
 #![no_main]
 #![no_std]
+#![forbid(unsafe_op_in_unsafe_fn)]
 
 extern crate alloc;
 
@@ -39,7 +40,7 @@ use malboot::{
 use malrynth_abi::{
     BOOT_ABI_VERSION, BOOT_MAGIC, BOOTSTRAP_IDENTITY_LIMIT, BootInfo, Framebuffer,
     KERNEL_BOOTSTRAP_MAX_SPAN, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, KernelEntry, KernelSegment,
-    MAX_KERNEL_SEGMENTS, MemoryKind, MemoryRegion, PixelFormat,
+    MAX_FIRMWARE_MEMORY_REGIONS, MAX_KERNEL_SEGMENTS, MemoryKind, MemoryRegion, PixelFormat,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
@@ -57,14 +58,10 @@ const MAX_KERNEL_PHYS_SPAN: u64 = 4 * 1024 * 1024;
 
 /// Upper bound on normalised memory regions handed to the kernel.
 ///
-/// QEMU/OVMF reports around a hundred descriptors. The array is allocated for this many
-/// before `ExitBootServices` because it cannot be grown afterwards.
-///
-/// A map that does not fit is **refused, never truncated**: a short region array would tell
-/// the kernel that physical memory it cannot see does not exist, and M1's allocator would
-/// then be free to hand out memory belonging to firmware or to a device. The refusal happens
-/// before `ExitBootServices` (step 4b), which is the last moment it can be reported.
-const MAX_MEMORY_REGIONS: usize = 256;
+/// Sourced directly from [`malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS`] (`512`) so `malboot`
+/// and `memory_boot` never drift. A map that does not fit is **refused, never truncated**: a
+/// short region array would tell the kernel that physical memory it cannot see does not exist.
+const MAX_MEMORY_REGIONS: usize = MAX_FIRMWARE_MEMORY_REGIONS;
 
 #[entry]
 fn main() -> Status {
@@ -146,8 +143,9 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
         );
         return Err(Status::LOAD_ERROR);
     }
+    let mut high_phys_base: Option<u64> = None;
     for seg in segments {
-        if seg.mem_size > 0 && seg.vaddr >= KERNEL_VIRT_BASE {
+        if seg.vaddr >= KERNEL_VIRT_BASE {
             let v_end = seg
                 .vaddr
                 .checked_add(seg.mem_size)
@@ -159,7 +157,31 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
                 );
                 return Err(Status::LOAD_ERROR);
             }
+            let virt_off = seg.vaddr - KERNEL_VIRT_BASE;
+            let inferred_base = seg.paddr.checked_sub(virt_off).ok_or(Status::LOAD_ERROR)?;
+            match high_phys_base {
+                None => high_phys_base = Some(inferred_base),
+                Some(expected) if expected == inferred_base => {}
+                Some(_) => {
+                    uefi::println!(
+                        "malboot: higher-half segment {:#x} violates linear bootstrap delta",
+                        seg.vaddr
+                    );
+                    return Err(Status::LOAD_ERROR);
+                }
+            }
+        } else if seg.vaddr != seg.paddr {
+            uefi::println!(
+                "malboot: pre-higher-half bootstrap segment must be identity-mapped (vaddr {:#x}, paddr {:#x})",
+                seg.vaddr,
+                seg.paddr
+            );
+            return Err(Status::LOAD_ERROR);
         }
+    }
+    if high_phys_base.is_none() {
+        uefi::println!("malboot: kernel ELF contains no higher-half PT_LOAD segments");
+        return Err(Status::LOAD_ERROR);
     }
     let entry_phys = elf::entry_phys_address(segments, image.entry).map_err(|e| {
         uefi::println!("malboot: invalid entry point {:#x}: {e:?}", image.entry);
@@ -176,10 +198,11 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     let image_size = high - low;
     let page_count = pages_for(image_size);
 
-    // Allocate the exact physical span requested by the kernel ELF.
+    // Allocate the exact physical span requested by the kernel ELF using `LOADER_CODE` so UEFI
+    // never merges adjacent `LOADER_DATA` `BootInfo` allocations into the kernel descriptor.
     boot::allocate_pages(
         AllocateType::Address(low),
-        MemoryType::LOADER_DATA,
+        MemoryType::LOADER_CODE,
         page_count,
     )
     .map_err(|e| {
@@ -316,8 +339,10 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     unsafe { core::ptr::write(info_ptr, info) };
 
     // SAFETY: `entry_phys` is the placed physical address of the ELF entry point inside a
-    // verified `PT_LOAD` segment, and the kernel declares `KernelEntry`. The kernel never returns.
+    // verified executable `PT_LOAD` segment, and the kernel declares `KernelEntry`.
     let entry: KernelEntry = unsafe { core::mem::transmute(entry_phys as *const ()) };
+    // SAFETY: `info_ptr` points to a fully initialized `< 4 GiB` `BootInfo` block in surviving
+    // `LOADER_DATA` memory after `ExitBootServices`, on the single bootstrap CPU.
     unsafe { entry(info_ptr as u64) }
 }
 

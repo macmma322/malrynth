@@ -2,8 +2,11 @@
 
 use super::{FrameRange, PAGE_SIZE, PhysicalAddress, PhysicalFrame};
 
-/// Maximum number of raw firmware regions accepted from the handoff.
-pub const MAX_RAW_REGIONS: usize = 260;
+/// Maximum number of raw regions accepted by [`canonicalize`]: up to
+/// [`malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS`] (`512`) firmware descriptors plus synthetic
+/// kernel reservations (`frame 0`, `BootInfo`, `regions_phys`, `KernelImage`, `Framebuffer`,
+/// and `AllocatorMetadata`).
+pub const MAX_RAW_REGIONS: usize = malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS + 8;
 
 /// Kernel-owned classification of physical memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -269,7 +272,9 @@ pub fn select_metadata_range_below(
 /// Physical-frame accounting for allocator-controlled RAM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Accounting {
-    /// Frames represented from zero through the highest described frame.
+    /// Total RAM-classified frames represented across `Usable`, `AcpiReclaimable`, `UefiRuntime`,
+    /// `BootInfo`, `KernelImage`, and `AllocatorMetadata` (excluding unmapped holes, `Reserved`,
+    /// and MMIO `Framebuffer` apertures).
     pub total_represented: u64,
     /// Frames the allocator owns, whether free or allocated.
     pub allocatable: u64,

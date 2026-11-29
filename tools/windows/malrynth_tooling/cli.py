@@ -195,12 +195,20 @@ def cmd_test(args: argparse.Namespace) -> int:
         env=kernel_env,
     )
 
-    # 5. Lint Kernel (panic-test)
+    # 5. Lint Kernel (panic-test + fault-test)
     step(
         "lint (kernel, panic-test)",
         [
             "cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
             "--features", "panic-test", "--", "-D", "warnings",
+        ],
+        env=kernel_env,
+    )
+    step(
+        "lint (kernel, fault-test)",
+        [
+            "cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
+            "--features", "fault-test", "--", "-D", "warnings",
         ],
         env=kernel_env,
     )

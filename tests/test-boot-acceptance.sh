@@ -144,4 +144,83 @@ LOG_M1A="${TEMP}/m1a.log"
 "${ROOT}/tools/run-qemu" --stage M1A --timeout 5 --quiet --serial-log "${LOG_M1A}" -- \
     python3 -c "import time; from pathlib import Path; Path('${LOG_M1A}').write_text('MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M0_BOOT_OK\n'); time.sleep(2)" >/dev/null
 
+# 11. Interactive QEMU argument construction & exec regression coverage:
+#     Must construct all three `-drive` pairs directly (readonly CODE pflash, writable VARS pflash
+#     in `${BUILD_DIR}/OVMF_VARS.fd`, and ESP/image drive) without fragile positional mutation,
+#     adapt `-display` to graphical vs headless environments, and copy a writable VARS store.
+STUB_BIN_DIR="${TEMP}/stub-bin"
+STUB_ESP="${TEMP}/stub-esp"
+STUB_BUILD="${TEMP}/stub-build"
+mkdir -p "${STUB_BIN_DIR}" "${STUB_ESP}/EFI/BOOT" "${STUB_ESP}/malrynth"
+printf 'MZstub' > "${STUB_ESP}/EFI/BOOT/BOOTX64.EFI"
+printf '\x7fELFstub' > "${STUB_ESP}/malrynth/kernel.elf"
+
+cat > "${STUB_BIN_DIR}/qemu-system-x86_64" <<'STUBEOF'
+#!/usr/bin/env bash
+set -euo pipefail
+out="${MALRYNTH_STUB_QEMU_OUT:?}"
+: > "${out}"
+for arg in "$@"; do
+    printf '%s\n' "${arg}" >> "${out}"
+done
+STUBEOF
+chmod +x "${STUB_BIN_DIR}/qemu-system-x86_64"
+
+if find_ovmf >/dev/null 2>&1; then
+    read -r EXPECTED_CODE EXPECTED_VARS < <(find_ovmf)
+    FAKE_IMG="${TEMP}/fake-esp.img"
+    printf 'raw-img' > "${FAKE_IMG}"
+
+    # 11a. `--print-args --interactive` in graphical environment (`DISPLAY=:0`)
+    mapfile -t GUI_ARGS < <(
+        DISPLAY=":0" WAYLAND_DISPLAY="" PATH="${STUB_BIN_DIR}:${PATH}" \
+            "${ROOT}/tools/run-qemu" --interactive --print-args --drive-image "${FAKE_IMG}" --memory-mib 2048 --cpu Haswell --smp 2
+    )
+    python3 - "${EXPECTED_CODE}" "${BUILD_DIR}/OVMF_VARS.fd" "${FAKE_IMG}" "${GUI_ARGS[@]}" <<'PY'
+import sys
+code_path, vars_path, img_path = sys.argv[1], sys.argv[2], sys.argv[3]
+args = sys.argv[4:]
+assert args[0] == "qemu-system-x86_64", args
+drives = [args[i + 1] for i, tok in enumerate(args[:-1]) if tok == "-drive"]
+assert drives == [
+    f"if=pflash,format=raw,readonly=on,file={code_path}",
+    f"if=pflash,format=raw,file={vars_path}",
+    f"format=raw,file={img_path}",
+], f"unexpected -drive list: {drives}"
+disp_idx = args.index("-display")
+assert args[disp_idx + 1] == "default", f"expected default display when DISPLAY is set: {args}"
+ser_idx = args.index("-serial")
+assert args[ser_idx + 1] == "mon:stdio", f"expected mon:stdio in interactive mode: {args}"
+assert args[args.index("-m") + 1] == "2048", args
+assert args[args.index("-cpu") + 1] == "Haswell", args
+assert args[args.index("-smp") + 1] == "2", args
+PY
+
+    # 11b. `--print-args --interactive` in headless environment (`DISPLAY="" WAYLAND_DISPLAY=""`)
+    mapfile -t HEADLESS_INT_ARGS < <(
+        DISPLAY="" WAYLAND_DISPLAY="" PATH="${STUB_BIN_DIR}:${PATH}" \
+            "${ROOT}/tools/run-qemu" --interactive --print-args --drive-image "${FAKE_IMG}"
+    )
+    python3 - "${HEADLESS_INT_ARGS[@]}" <<'PY'
+import sys
+args = sys.argv[1:]
+disp_idx = args.index("-display")
+assert args[disp_idx + 1] == "none", f"expected -display none when no GUI display env is set: {args}"
+PY
+
+    # 11c. Full `exec` path (`--interactive` without `--print-args`) copies writable VARS and
+    #      leaves zero leaked `qemu-run.*` directories.
+    EXEC_OUT="${TEMP}/exec-args.txt"
+    BEFORE_RUN_DIRS="$(find "${BUILD_DIR}" -maxdepth 1 -name 'qemu-run.*' 2>/dev/null | wc -l)"
+    DISPLAY="" WAYLAND_DISPLAY="" MALRYNTH_STUB_QEMU_OUT="${EXEC_OUT}" PATH="${STUB_BIN_DIR}:${PATH}" \
+        "${ROOT}/tools/run-qemu" --interactive --drive-image "${FAKE_IMG}" >/dev/null
+    AFTER_RUN_DIRS="$(find "${BUILD_DIR}" -maxdepth 1 -name 'qemu-run.*' 2>/dev/null | wc -l)"
+    assert_eq "${AFTER_RUN_DIRS}" "${BEFORE_RUN_DIRS}" "no leaked qemu-run temp dirs on interactive exec"
+    [[ -f "${BUILD_DIR}/OVMF_VARS.fd" ]] || { echo "FAIL: interactive OVMF_VARS.fd was not created" >&2; exit 1; }
+    grep -qxF "if=pflash,format=raw,readonly=on,file=${EXPECTED_CODE}" "${EXEC_OUT}"
+    grep -qxF "if=pflash,format=raw,file=${BUILD_DIR}/OVMF_VARS.fd" "${EXEC_OUT}"
+    grep -qxF "format=raw,file=${FAKE_IMG}" "${EXEC_OUT}"
+    grep -qxF "mon:stdio" "${EXEC_OUT}"
+fi
+
 echo "stage-aware boot acceptance regressions passed"
