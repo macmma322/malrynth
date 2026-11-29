@@ -1,16 +1,13 @@
-//! The Malrynth kernel — M1A physical ownership & M1B higher-half virtual memory.
+//! The Malrynth kernel — M1A physical ownership, M1B higher-half virtual memory, and GOP MMIO console.
 //!
 //! # Scope of the current stage
 //!
 //! M1A validates the boot handoff, canonicalizes physical ownership, reserves metadata, and
 //! owns physical frames. M1B transitions the kernel to the canonical higher half
 //! (`0xFFFF_FFFF_8000_0000`), constructs Malrynth-owned 4-level page tables with strict
-//! physical-frame W^X (excluding kernel image and dead loader pages from writable direct-map
-//! aliases), guarded kernel stacks, a RAM-only physical direct map (ADR-0006), explicit MMIO
-//! mapping, and the initial kernel heap (`alloc`).
-//!
-//! Interrupts, exceptions (M1C), APIC/timers (M1D), ACPI MADT (M1E), SMP (M1F), user mode,
-//! capabilities, IPC, drivers, and graphics remain later stages.
+//! physical-frame W^X across all virtual aliases, guarded kernel stacks, a RAM-only physical
+//! direct map (ADR-0006), an explicitly mapped virtual MMIO GOP diagnostic console, and the
+//! initial kernel heap (`alloc`).
 
 #![no_std]
 #![no_main]
@@ -27,13 +24,18 @@ mod serial;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use arch::x86_64::{
-    activate_and_switch_stack, flush_tlb_all, halt_forever, invlpg, query_cpu_paging_info,
-    read_cr0, read_cr3, read_cr4, read_efer,
+    CpuPagingInfo, activate_and_switch_stack, flush_tlb_all, halt_forever, invlpg,
+    query_cpu_paging_info, read_cr0, read_cr3, read_cr4, read_efer,
 };
 use core::mem::{MaybeUninit, size_of};
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use malrynth_abi::{
     BOOTSTRAP_IDENTITY_LIMIT, BootInfo, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, PixelFormat,
+};
+use malrynth_kernel::framebuffer::{
+    DiagnosticSnapshot, FatalBannerInfo, MappedFramebuffer, MmioPixelSink, render_boot_diagnostics,
+    render_fatal_banner, render_panic_banner,
 };
 use malrynth_kernel::memory::{
     DIRECT_MAP_BASE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE, KernelHeap, PhysicalAddress,
@@ -45,12 +47,92 @@ static KERNEL_HEAP: KernelHeap = KernelHeap::new();
 /// Kernel version, sourced from the crate manifest so it cannot drift from Cargo.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
 
+/// Build profile + Boot ABI identity displayed on serial and framebuffer diagnostics.
+const BUILD_IDENTITY: &str = if cfg!(debug_assertions) {
+    "ABI-V2 DEBUG"
+} else {
+    "ABI-V2 RELEASE"
+};
+
 #[cfg(not(feature = "panic-test"))]
 const BOOT_OK_MARKER: &str = "MALRYNTH_M0_BOOT_OK";
 
 const BOOT_FAIL_MARKER: &str = "MALRYNTH_M0_BOOT_FAIL";
 
 static mut POST_VMEM_CTX: MaybeUninit<memory_boot::PreparedVirtualMemory> = MaybeUninit::uninit();
+static mut BOOT_CPU_INFO: MaybeUninit<CpuPagingInfo> = MaybeUninit::uninit();
+
+/// Post-`CR3` MMIO framebuffer state published ONLY after switching to Malrynth-owned page
+/// tables so neither normal rendering nor fatal panic/exception handlers can ever dereference
+/// a stale pre-`CR3` identity pointer.
+static FB_MMIO_READY: AtomicBool = AtomicBool::new(false);
+/// One-shot reentrancy guard ensuring a fatal panic or CPU exception never re-enters
+/// framebuffer rendering if a secondary fault occurs.
+static FB_FATAL_CLAIMED: AtomicBool = AtomicBool::new(false);
+static FB_BASE_PHYS: AtomicU64 = AtomicU64::new(0);
+static FB_VIRT_BASE: AtomicU64 = AtomicU64::new(0);
+static FB_SIZE: AtomicU64 = AtomicU64::new(0);
+static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
+static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
+static FB_STRIDE_PX: AtomicU32 = AtomicU32::new(0);
+static FB_FORMAT: AtomicU32 = AtomicU32::new(0);
+
+fn publish_post_cr3_framebuffer(mapped: MappedFramebuffer) {
+    let geom = mapped.geometry();
+    let format_code = match geom.format() {
+        PixelFormat::None => 0,
+        PixelFormat::Bgrx8888 => 1,
+        PixelFormat::Rgbx8888 => 2,
+    };
+    FB_BASE_PHYS.store(mapped.base_phys(), Ordering::Relaxed);
+    FB_VIRT_BASE.store(mapped.virt_base(), Ordering::Relaxed);
+    FB_SIZE.store(geom.size(), Ordering::Relaxed);
+    FB_WIDTH.store(geom.width(), Ordering::Relaxed);
+    FB_HEIGHT.store(geom.height(), Ordering::Relaxed);
+    FB_STRIDE_PX.store(geom.stride_px(), Ordering::Relaxed);
+    FB_FORMAT.store(format_code, Ordering::Relaxed);
+    FB_MMIO_READY.store(true, Ordering::Release);
+}
+
+/// Claims exclusive one-shot fatal framebuffer access and returns the active [`MappedFramebuffer`]
+/// if MMIO mapping succeeded after `CR3` activation and no prior fatal render occurred.
+pub(crate) fn claim_fatal_framebuffer() -> Option<MappedFramebuffer> {
+    if !FB_MMIO_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    if FB_FATAL_CLAIMED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return None;
+    }
+    let format = match FB_FORMAT.load(Ordering::Relaxed) {
+        1 => PixelFormat::Bgrx8888,
+        2 => PixelFormat::Rgbx8888,
+        _ => return None,
+    };
+    MappedFramebuffer::from_published_mmio(
+        FB_BASE_PHYS.load(Ordering::Relaxed),
+        FB_VIRT_BASE.load(Ordering::Relaxed),
+        FB_SIZE.load(Ordering::Relaxed),
+        FB_WIDTH.load(Ordering::Relaxed),
+        FB_HEIGHT.load(Ordering::Relaxed),
+        FB_STRIDE_PX.load(Ordering::Relaxed),
+        format,
+    )
+    .ok()
+}
+
+/// Renders a fatal error banner if the post-`CR3` MMIO framebuffer is active and unclaimed.
+#[allow(dead_code)]
+pub(crate) fn try_render_fatal_banner(info: FatalBannerInfo<'_>) {
+    if let Some(mapped) = claim_fatal_framebuffer() {
+        // SAFETY: `mapped` was published after `CR3` switched to `pml4_phys` and `FB_FATAL_CLAIMED`
+        // guarantees single-writer non-reentrant access before halting.
+        let mut sink = unsafe { MmioPixelSink::from_mapped(mapped) };
+        render_fatal_banner(mapped.geometry(), &mut sink, info);
+    }
+}
 
 unsafe extern "C" {
     static __bss_start: u8;
@@ -75,10 +157,14 @@ pub unsafe extern "sysv64" fn kernel_main(boot_info_phys: u64) -> ! {
     unsafe { serial::init() };
 
     let cpu = query_cpu_paging_info();
+    // SAFETY: single-core early boot; written once before `post_vmem_main` reads it.
+    unsafe {
+        (&raw mut BOOT_CPU_INFO).write(MaybeUninit::new(cpu));
+    }
 
     println!();
     println!("MALRYNTH KERNEL");
-    println!("version: {VERSION}");
+    println!("version: {VERSION} ({BUILD_IDENTITY})");
     println!("arch: x86_64");
     println!("boot: UEFI (higher-half)");
     println!(
@@ -157,10 +243,9 @@ pub unsafe extern "sysv64" fn kernel_main(boot_info_phys: u64) -> ! {
         slot as u64
     };
 
-    // Atomically switch CR3 and RSP to Malrynth-owned 4-level page tables and guarded
-    // higher-half kernel stack with zero stack accesses in between.
     // SAFETY: `pml4_phys` maps all higher-half kernel segments, read-only `BootInfo`, writable
-    // allocator metadata, the guarded stack ending at `stack_top`, and the initial heap.
+    // allocator metadata, the guarded stack ending at `stack_top`, the initial heap, and any
+    // validated MMIO framebuffer.
     unsafe {
         activate_and_switch_stack(pml4_phys, stack_top, post_vmem_main, ctx_ptr);
     }
@@ -176,12 +261,10 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     // SAFETY: `ctx_ptr` points to the statically allocated `POST_VMEM_CTX` initialized above,
     // and only this single-core function accesses it.
     let ctx = unsafe { &mut *(ctx_ptr as *mut memory_boot::PreparedVirtualMemory) };
+    // SAFETY: `BOOT_CPU_INFO` was initialized once in `kernel_main` before switching `CR3`.
+    let cpu_ptr = &raw const BOOT_CPU_INFO;
+    let cpu = unsafe { (*cpu_ptr).assume_init_ref() };
 
-    // Explicitly verify hardware memory-protection control bits:
-    // - CR0.WP (bit 16) must be set so ring-0 cannot write to read-only kernel pages.
-    // - IA32_EFER.NXE (bit 11) must be set so NO_EXECUTE PTE bits are active.
-    // - CR4.LA57 (bit 12) must be clear (4-level paging).
-    // - CR3 must point to the Malrynth-owned PML4 root.
     let cr0 = read_cr0();
     let cr4 = read_cr4();
     let efer = read_efer();
@@ -200,6 +283,12 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     invlpg(ctx.heap_base);
     flush_tlb_all();
 
+    // Publish post-CR3 MMIO framebuffer state now that `ctx.pml4_phys` is active, so any panic
+    // from this point onward can render a fatal banner safely through the MMIO window.
+    if let Ok(mapped) = ctx.framebuffer {
+        publish_post_cr3_framebuffer(mapped);
+    }
+
     // SAFETY: `ctx.heap_base..ctx.heap_base + ctx.heap_size` was mapped `RW-` + `NX` inside
     // `KERNEL_HEAP_BASE` with flanking unmapped guard pages before `CR3` switched.
     if !unsafe { KERNEL_HEAP.init(ctx.heap_base as *mut u8, ctx.heap_size as usize) } {
@@ -208,7 +297,6 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         halt_forever();
     }
 
-    // Exercise `extern crate alloc` (including ZST and aligned heap blocks) and verify heap invariants.
     let heap_baseline = KERNEL_HEAP.stats();
     {
         let _zst_box = Box::new(());
@@ -236,7 +324,6 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         halt_forever();
     }
 
-    // Rebind the physical frame allocator through the now-active RAM direct map.
     // SAFETY: `CR3` has already switched to `ctx.pml4_phys`, mapping `AllocatorMetadata` RW-.
     let mut allocator = match unsafe { memory_boot::bind_post_vmem_allocator(ctx) } {
         Ok(allocator) => allocator,
@@ -257,11 +344,6 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         halt_forever();
     }
 
-    // Verify ADR-0006 + B1 physical W^X invariants:
-    // - Frame 0 (`Reserved`) must fail closed in the RAM direct map.
-    // - `KERNEL_PHYS_BASE` (`KernelImage`) must fail closed in the RAM direct map so `.text`
-    //   and `.rodata` have zero direct-map aliases.
-    // - `BootInfo` must be read-only (`phys_to_virt_writable` returns `None`).
     if ctx
         .direct_map
         .phys_to_virt(PhysicalAddress::new(0))
@@ -280,8 +362,20 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         halt_forever();
     }
 
-    // SAFETY: `ctx.boot_info_virt` was resolved through `direct_map` as `ReadOnly` (`R--`, `NX`)
-    // and remains mapped read-only after dropping UEFI's identity map.
+    // Also verify ADR-0006 Invariant #2 & #5 live: if a framebuffer exists, its physical base
+    // MUST fail closed in `direct_map.phys_to_virt`!
+    if let Ok(mapped) = ctx.framebuffer
+        && ctx
+            .direct_map
+            .phys_to_virt(PhysicalAddress::new(mapped.base_phys()))
+            .is_some()
+    {
+        println!("FATAL: framebuffer physical range exposed in RAM direct map");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    // SAFETY: `ctx.boot_info_virt` is mapped `ReadOnly` (`R--`, `NX`) in `direct_map`.
     let info = unsafe { &*(ctx.boot_info_virt as *const BootInfo) };
 
     println!("M1B virtual memory:");
@@ -318,6 +412,53 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     println!("MALRYNTH_M1B_VMEM_OK");
 
     report_framebuffer(info);
+    match ctx.framebuffer {
+        Ok(mapped) => {
+            let geom = mapped.geometry();
+            let snapshot = DiagnosticSnapshot {
+                version: VERSION,
+                build_identity: BUILD_IDENTITY,
+                stage: "M1B (HIGHER-HALF VMEM + MMIO)",
+                cpu_vendor: cpu.vendor_str(),
+                cpu_brand: cpu.brand_str(),
+                max_phys_bits: cpu.max_phys_bits,
+                represented_frames: ctx.m1b_accounting.total_represented,
+                allocatable_frames: ctx.m1b_accounting.allocatable,
+                reserved_frames: ctx.m1b_accounting.reserved,
+                allocated_frames: ctx.m1b_accounting.allocated,
+                free_frames: ctx.m1b_accounting.free,
+                pml4_phys: ctx.pml4_phys.as_u64(),
+                direct_map_ranges: ctx.direct_map.ranges().len(),
+                heap_base: ctx.heap_base,
+                heap_total_bytes: heap_after.total_bytes,
+                heap_used_bytes: heap_after.used_bytes,
+                fb_phys_base: mapped.base_phys(),
+                fb_virt_base: mapped.virt_base(),
+                exception_status: "PENDING (M1C NEXT)",
+                final_result: if cfg!(feature = "panic-test") {
+                    "PANIC-TEST INJECTION NEXT"
+                } else {
+                    "MALRYNTH_M0_BOOT_OK (M0 + M1A + M1B)"
+                },
+            };
+            // SAFETY: `CR3` has switched to `ctx.pml4_phys`, where `mapped` was mapped `RW-` MMIO
+            // disjoint from RAM, on a single CPU before interrupts.
+            let mut sink = unsafe { MmioPixelSink::from_mapped(mapped) };
+            render_boot_diagnostics(geom, &mut sink, &snapshot);
+            println!(
+                "framebuffer diagnostics: active ({}x{}, {}, phys {:#018x} -> mmio {:#018x})",
+                geom.width(),
+                geom.height(),
+                geom.format_name(),
+                mapped.base_phys(),
+                mapped.virt_base()
+            );
+        }
+        Err(reason) => {
+            println!("framebuffer diagnostics: inactive ({reason})");
+        }
+    }
+
     println!("boot services exited");
     report_image_extent(info);
     println!("kernel entered successfully");
@@ -412,6 +553,14 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         );
     }
     println!("  {}", info.message());
+
+    if let Some(mapped) = claim_fatal_framebuffer() {
+        let loc = info.location().map(|l| (l.file(), l.line(), l.column()));
+        // SAFETY: `mapped` was published after `CR3` switched to `pml4_phys` and
+        // `claim_fatal_framebuffer` guarantees one-shot non-reentrant access.
+        let mut sink = unsafe { MmioPixelSink::from_mapped(mapped) };
+        render_panic_banner(mapped.geometry(), &mut sink, loc);
+    }
 
     debug::print(&backtrace);
 
