@@ -3,9 +3,10 @@
 use crate::println;
 use core::mem::{align_of, size_of};
 use malrynth_abi::{BootInfo, MemoryKind, MemoryRegion};
+use malrynth_kernel::framebuffer::{FramebufferError, ValidatedFramebuffer};
 use malrynth_kernel::memory::{
-    BitmapAllocator, CanonicalRegion, FrameRange, MapError, OwnershipKind, PhysicalFrame,
-    RawRegion, canonicalize, metadata_frames_required, select_metadata_range,
+    Accounting, BitmapAllocator, CanonicalRegion, FrameRange, MapError, OwnershipKind,
+    PhysicalFrame, RawRegion, canonicalize, metadata_frames_required, select_metadata_range,
 };
 
 const MAX_FIRMWARE_REGIONS: usize = 256;
@@ -62,7 +63,13 @@ impl From<MapError> for BootMemoryError {
     }
 }
 
-pub(crate) fn initialize(info: &BootInfo) -> Result<BitmapAllocator<'static>, BootMemoryError> {
+pub(crate) struct BootMemoryState {
+    pub(crate) _allocator: BitmapAllocator<'static>,
+    pub(crate) accounting: Accounting,
+    pub(crate) framebuffer: Result<ValidatedFramebuffer, FramebufferError>,
+}
+
+pub(crate) fn initialize(info: &BootInfo) -> Result<BootMemoryState, BootMemoryError> {
     let firmware_count =
         usize::try_from(info.regions_len).map_err(|_| BootMemoryError::BadRegionCount)?;
     if firmware_count == 0 || firmware_count > MAX_FIRMWARE_REGIONS {
@@ -211,6 +218,8 @@ pub(crate) fn initialize(info: &BootInfo) -> Result<BitmapAllocator<'static>, Bo
         return Err(BootMemoryError::SelfCheckAccounting);
     }
 
+    let framebuffer = ValidatedFramebuffer::validate_reserved(info, &canonical[..canonical_count]);
+
     println!("M1A physical memory:");
     println!("  raw descriptors: {firmware_count} (complete)");
     println!("  canonical ranges: {canonical_count}");
@@ -231,7 +240,11 @@ pub(crate) fn initialize(info: &BootInfo) -> Result<BitmapAllocator<'static>, Bo
     );
     println!("  allocator self-check: {SELF_CHECK_FRAMES} unique frames, accounting restored");
     println!("MALRYNTH_M1A_MEMORY_OK");
-    Ok(allocator)
+    Ok(BootMemoryState {
+        _allocator: allocator,
+        accounting: baseline,
+        framebuffer,
+    })
 }
 
 fn early_buffers() -> (&'static mut [u64], &'static mut [CanonicalRegion]) {

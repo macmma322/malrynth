@@ -28,7 +28,12 @@ mod serial;
 
 use arch::x86_64::halt_forever;
 use core::panic::PanicInfo;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use malrynth_abi::{BootInfo, KERNEL_PHYS_BASE, PixelFormat};
+use malrynth_kernel::framebuffer::{
+    DiagnosticSnapshot, MmioPixelSink, ValidatedFramebuffer, render_boot_diagnostics,
+    render_panic_banner,
+};
 
 /// Kernel version, sourced from the crate manifest so it cannot drift from Cargo.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
@@ -55,6 +60,51 @@ unsafe extern "C" {
     static __kernel_start: u8;
     /// End of the kernel image, provided by the linker script.
     static __kernel_end: u8;
+}
+
+/// Atomic early-boot framebuffer diagnostic state so the panic handler can safely render
+/// a panic banner without locking or allocating.
+static FB_READY: AtomicBool = AtomicBool::new(false);
+static FB_BASE_PHYS: AtomicU64 = AtomicU64::new(0);
+static FB_SIZE: AtomicU64 = AtomicU64::new(0);
+static FB_WIDTH: AtomicU32 = AtomicU32::new(0);
+static FB_HEIGHT: AtomicU32 = AtomicU32::new(0);
+static FB_STRIDE_PX: AtomicU32 = AtomicU32::new(0);
+static FB_FORMAT: AtomicU32 = AtomicU32::new(0);
+
+fn publish_panic_framebuffer(fb: ValidatedFramebuffer) {
+    let format_code = match fb.format() {
+        PixelFormat::None => 0,
+        PixelFormat::Bgrx8888 => 1,
+        PixelFormat::Rgbx8888 => 2,
+    };
+    FB_BASE_PHYS.store(fb.base_phys(), Ordering::Relaxed);
+    FB_SIZE.store(fb.size(), Ordering::Relaxed);
+    FB_WIDTH.store(fb.width(), Ordering::Relaxed);
+    FB_HEIGHT.store(fb.height(), Ordering::Relaxed);
+    FB_STRIDE_PX.store(fb.stride_px(), Ordering::Relaxed);
+    FB_FORMAT.store(format_code, Ordering::Relaxed);
+    FB_READY.store(true, Ordering::Release);
+}
+
+fn load_panic_framebuffer() -> Option<ValidatedFramebuffer> {
+    if !FB_READY.load(Ordering::Acquire) {
+        return None;
+    }
+    let format = match FB_FORMAT.load(Ordering::Relaxed) {
+        1 => PixelFormat::Bgrx8888,
+        2 => PixelFormat::Rgbx8888,
+        _ => return None,
+    };
+    ValidatedFramebuffer::validate_raw(&malrynth_abi::Framebuffer {
+        base_phys: FB_BASE_PHYS.load(Ordering::Relaxed),
+        size: FB_SIZE.load(Ordering::Relaxed),
+        width: FB_WIDTH.load(Ordering::Relaxed),
+        height: FB_HEIGHT.load(Ordering::Relaxed),
+        stride_px: FB_STRIDE_PX.load(Ordering::Relaxed),
+        format,
+    })
+    .ok()
 }
 
 /// The Malrynth kernel entry point.
@@ -116,8 +166,8 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         halt_forever();
     }
 
-    let _physical_allocator = match memory_boot::initialize(info) {
-        Ok(allocator) => allocator,
+    let memory_state = match memory_boot::initialize(info) {
+        Ok(state) => state,
         Err(error) => {
             println!("FATAL: physical-memory initialization rejected: {error}");
             println!("{BOOT_FAIL_MARKER}");
@@ -125,6 +175,39 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         }
     };
     report_framebuffer(info);
+    match memory_state.framebuffer {
+        Ok(fb) => {
+            let snapshot = DiagnosticSnapshot {
+                version: VERSION,
+                stage: "M1A (PHYSICAL MEMORY)",
+                represented_frames: memory_state.accounting.total_represented,
+                allocatable_frames: memory_state.accounting.allocatable,
+                reserved_frames: memory_state.accounting.reserved,
+                free_frames: memory_state.accounting.free,
+                acpi_rsdp_phys: info.acpi_rsdp_phys,
+            };
+            // SAFETY: `memory_boot::initialize` proved `[fb.base_phys, fb.base_phys + fb.size)`
+            // is exclusively reserved as `OwnershipKind::Framebuffer`, and early boot runs on
+            // one CPU under UEFI's identity mapping with no other writer.
+            let mut sink = unsafe { MmioPixelSink::new(fb) };
+            render_boot_diagnostics(fb, &mut sink, &snapshot);
+            publish_panic_framebuffer(fb);
+            let fmt_name = match fb.format() {
+                PixelFormat::Bgrx8888 => "BGRX8888",
+                PixelFormat::Rgbx8888 => "RGBX8888",
+                PixelFormat::None => "none",
+            };
+            println!(
+                "framebuffer diagnostics: active ({}x{}, {})",
+                fb.width(),
+                fb.height(),
+                fmt_name
+            );
+        }
+        Err(reason) => {
+            println!("framebuffer diagnostics: inactive ({reason})");
+        }
+    }
 
     // The loader calls ExitBootServices before entering the kernel, so reaching this point
     // at all is the proof. It is reported here because the kernel owns the console.
@@ -156,8 +239,8 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
 
 /// Reports the framebuffer, if the loader discovered one.
 ///
-/// M0 reports and does not draw. Graphics belong to M6, and drawing here would create a
-/// dependency on a framebuffer layout that has not been specified.
+/// Early diagnostics validate and render a fixed-grid status view after M1A reservation;
+/// full graphics and composition belong to M6.
 fn report_framebuffer(info: &BootInfo) {
     if info.framebuffer_present == 0 {
         println!("framebuffer NOT PRESENT");
@@ -241,6 +324,14 @@ fn panic(info: &PanicInfo<'_>) -> ! {
         );
     }
     println!("  {}", info.message());
+
+    if let Some(fb) = load_panic_framebuffer() {
+        let loc = info.location().map(|l| (l.file(), l.line(), l.column()));
+        // SAFETY: published only after exclusive framebuffer reservation succeeded; early boot
+        // is single-CPU and halts immediately after panic output.
+        let mut sink = unsafe { MmioPixelSink::new(fb) };
+        render_panic_banner(fb, &mut sink, loc);
+    }
 
     // Captured at handler entry, before any printing perturbs the stack, so the trace
     // reflects the panic site rather than the panic handler's own frames.
