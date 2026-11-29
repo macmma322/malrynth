@@ -50,6 +50,12 @@ workflow mappings live in `docs/operations/ENGINEERING-ADOPTION.md`,
 `docs/operations/ENGINEERING-POLICY.md`, `docs/operations/AGENT-ROLES.md`, and
 `docs/operations/ENGINEERING-WORKFLOWS.md`.
 
+## Developer entry points
+
+- Native Windows: `python tools/windows/malrynth.py <doctor|build|test|verify|panic>`; see
+  [`operations/DEVELOPMENT-ENVIRONMENT.md`](operations/DEVELOPMENT-ENVIRONMENT.md).
+- Linux reference: `./tools/<doctor|build|test|run-qemu>`; see the same environment document.
+
 ## Rules
 
 1. **Every document declares a status** — LOCKED / ACCEPTED / PROPOSED / EXPERIMENTAL /
