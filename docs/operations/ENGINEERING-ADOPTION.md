@@ -97,9 +97,12 @@ The project-local acceptance checks are:
    the adoption files.
 
 The historical pre-reconciliation baseline passed the M0-only checks, but it is not evidence
-for the current M1A tree. Current-branch verification is recorded only after the reconciled
-M1A suite, including host allocator tests, M1A boot markers, QEMU boots, and Windows contract
-tests, completes.
+for the current M1A tree. The reconciled branch now passes `./tools/test`, including the
+adoption and linked-worktree regression gates, formatting, all Clippy targets, five ABI tests,
+six loader-map tests, eleven allocator tests, release build, three QEMU boots with both
+`MALRYNTH_M0_BOOT_OK` and `MALRYNTH_M1A_MEMORY_OK`, panic-path verification with six frames,
+and reproducibility across build paths. `tools/scan-secrets --worktree` and `--staged` both
+pass. Windows contract tests remain to be run on the native workstation.
 
 ## Independent review
 

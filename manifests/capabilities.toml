@@ -6,11 +6,11 @@ profile_status = "verified"
 [[capability]]
 name = "malrynth-local-tools"
 source = "repository"
-revision = "30bc935585421c98f38c81140df5b01ebe34fbf0"
+revision = "6f3af28f4008a78979e226fdfe54c65302e1d491"
 license = "none selected (project policy)"
 providers = ["all"]
 status = "active"
-verification = "tools/check-adoption and tools/test at 30bc935585421c98f38c81140df5b01ebe34fbf0"
+verification = "tools/check-adoption and tools/test at 6f3af28f4008a78979e226fdfe54c65302e1d491"
 network = "none for read-only checks"
 cost = "none"
 rollback = "remove the project-local adoption files"
