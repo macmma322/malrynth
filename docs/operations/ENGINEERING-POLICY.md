@@ -83,9 +83,13 @@ inventory.
 ## Verification
 
 Run the cheapest sufficient checks first, then the relevant integration checks. The normal
-gate is `./tools/test`, with three consecutive QEMU boots, panic-path verification, and a
-reproducibility check. The adoption-specific gate is `./tools/check-adoption`. Never weaken an
-assertion or suppress a failure to obtain a green result. Read-only roles use
+POSIX gate is `./tools/test`, with three consecutive QEMU boots, panic-path verification, and
+a reproducibility check. The adoption-specific gate (`./tools/check-adoption` and
+`tests/test-engineering-tools.sh`) is POSIX-only and runs inside `./tools/test` (or via Git
+Bash on Windows). Native Windows `python tools/windows/malrynth.py test` validates formatting,
+lints, Rust unit tests, builds, QEMU boot, and the panic path, while Python tooling tests are
+run separately via `python -m unittest discover -s tests/windows-tooling`.
+Never weaken an assertion or suppress a failure to obtain a green result. Read-only roles use
 `./tools/check-adoption --manifest-only`; the full gate intentionally creates a disposable
 claim probe and requires a writable temporary directory.
 

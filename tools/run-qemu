@@ -94,14 +94,19 @@ qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "file:${SERIAL_LOG}" \
     >"${BUILD_DIR}/qemu.stderr" 2>&1 &
 QEMU_PID=$!
 
+clean_serial() {
+    sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${SERIAL_LOG}" 2>/dev/null || true
+}
+
 result="timeout"
 deadline=$(( SECONDS + TIMEOUT ))
 while (( SECONDS < deadline )); do
-    if grep -qF "${BOOT_FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+    cleaned_log="$(clean_serial)"
+    if grep -qxF "${BOOT_FAIL_MARKER}" <<< "${cleaned_log}"; then
         result="fail-marker"; break
     fi
-    if grep -qF "${BOOT_OK_MARKER}" "${SERIAL_LOG}" 2>/dev/null \
-        && grep -qF "${M1A_OK_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+    if grep -qxF "${BOOT_OK_MARKER}" <<< "${cleaned_log}" \
+        && grep -qxF "${M1A_OK_MARKER}" <<< "${cleaned_log}"; then
         result="ok"; break
     fi
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then

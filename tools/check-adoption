@@ -51,6 +51,8 @@ for entry in entries:
     if entry["status"] == "active":
         require(re.fullmatch(r"[0-9a-f]{40}", entry["revision"]) is not None,
                 f"active capability {entry['name']} needs a full revision SHA")
+        require(isinstance(entry.get("permissions"), str) and bool(entry["permissions"].strip()),
+                f"active capability {entry['name']} requires permissions scope")
 require({item["name"] for item in entries} >= {"malrynth-local-tools", "vercel-skills", "skillfish"},
         "required capability entries are missing")
 PY

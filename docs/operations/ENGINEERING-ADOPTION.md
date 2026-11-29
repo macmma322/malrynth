@@ -117,6 +117,26 @@ The reconciled review additionally found the new linked-worktree test script had
 executable Git mode and that the polish workflow missed staged whitespace. Both were fixed in
 `a82f5f6`. The review found no further claim, recovery, capability, secret-audit, or M1A issue.
 
+A subsequent PR #2 review on `554761f` raised 12 findings, all addressed on this branch:
+- `tools/claim-task` now serializes `claim`, `release`, and non-blocking `recover` with a
+  per-task OS file lock (`flock`) so delayed releases and concurrent recoveries cannot corrupt
+  active or subsequent claims.
+- `tools/scan-secrets --staged` now includes staged renames (`ACMR`) and inspects staged index
+  blobs directly even when the working-tree path was deleted.
+- `tools/run-qemu` and `tools/check-panic-path` match `MALRYNTH_M0_BOOT_OK`,
+  `MALRYNTH_M1A_MEMORY_OK`, and `MALRYNTH_M0_BOOT_FAIL` as complete logical lines after CR/ANSI
+  stripping, and Windows `malrynth_tooling/runner.py` and `panic.py` require
+  `MALRYNTH_M1A_MEMORY_OK` as well.
+- `manifests/capabilities.toml` records `permissions` scopes, enforced by `tools/check-adoption`
+  for active capabilities.
+- `tools/workflow` checks untracked non-binary files for whitespace errors in `polish-audit` and
+  `security-audit`.
+- `tests/test-engineering-tools.sh` uses unique per-run task IDs, releases claims in cleanup, and
+  covers delayed release, active-lock recovery rejection, staged rename/deleted secrets, and
+  untracked whitespace errors.
+- `docs/operations/ENGINEERING-POLICY.md` documents the POSIX-only adoption gate scope relative
+  to Windows `malrynth.py test`, and `docs/architecture/SYSTEM-OVERVIEW.md` reflects M1A.
+
 ## Remaining work and blockers
 
 - Maintainer review and merge authorization remain pending on PR #2.

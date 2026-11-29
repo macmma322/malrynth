@@ -1,6 +1,7 @@
 # Malrynth System Overview
 
-**Status:** PROPOSED (architecture). Only the boot path below M0 is implemented.
+**Status:** PROPOSED (architecture). Implemented through M0 boot and M1A physical-memory
+ownership; M1B paging and higher milestones remain unimplemented.
 
 ## What Malrynth is
 
@@ -12,7 +13,7 @@ distribution, a Linux fork, or a desktop environment.
               |
         Malrynth Boot            <- implemented (M0)
               |
-        MALRYNTH KERNEL          <- implemented (M0: entry + diagnostics only)
+        MALRYNTH KERNEL          <- implemented (M0 entry + diagnostics, M1A physical memory)
               |
         Malrynth system services <- M2-M5
               |
@@ -60,18 +61,19 @@ architecture-specific code is confined behind `core/kernel/src/arch/`, so ARM64 
 additive change rather than a rewrite. `arch/mod.rs` enforces this with a `compile_error!`
 on unsupported targets rather than a silent stub.
 
-## Current state (M0)
+## Current state (M1A integrated, M1B next)
 
 Implemented and verified:
 
 - A UEFI loader that reads, validates and places an ELF64 kernel image.
 - A versioned, `#[repr(C)]` handoff ABI with layout assertions under test.
 - `ExitBootServices`, transferring the machine from firmware to Malrynth.
-- A kernel entry point that validates the handoff, normalises and reports the memory map,
-  reports the framebuffer, and emits diagnostics over a 16550 UART.
-- A deterministic QEMU boot test asserting an exact success marker, with verified failure
-  detection.
+- A kernel entry point that validates the handoff, canonicalizes and takes ownership of the
+  physical memory map via a deterministic bitmap allocator (M1A), reports the framebuffer, and
+  emits diagnostics over a 16550 UART.
+- A deterministic QEMU boot test asserting both M0 and M1A success markers, with verified
+  failure detection.
 
-Not implemented, and not pretended to be: memory management, paging, interrupts, exceptions,
-timers, SMP, user mode, processes, scheduling, syscalls, capabilities, IPC, drivers,
-filesystems, networking, graphics, and every application.
+Not implemented, and not pretended to be: page tables and virtual memory (M1B), exceptions,
+interrupts, timers, SMP, user mode, processes, scheduling, syscalls, capabilities, IPC,
+drivers, filesystems, networking, graphics, and every application.

@@ -55,13 +55,27 @@ fi
 
 mkdir -p "${CLAIM_ROOT}"
 claim="${CLAIM_ROOT}/${task}"
+lock_file="${CLAIM_ROOT}/.${task}.lock"
 
 read_owner() {
     sed -n 's/^owner=//p' "$1" | head -n 1
 }
 
+acquire_lock() {
+    local mode="$1"
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$lock_file"
+        if [[ "$mode" == "nonblock" ]]; then
+            flock -n 9 || return 1
+        else
+            flock -x 9
+        fi
+    fi
+}
+
 case "$operation" in
     claim)
+        acquire_lock block
         if [[ -e "$claim" ]]; then
             echo "task already claimed: ${task}" >&2
             exit 1
@@ -86,6 +100,7 @@ case "$operation" in
         echo "claimed ${task} as ${owner}"
         ;;
     release)
+        acquire_lock block
         [[ -f "$claim" ]] || { echo "no complete claim exists: ${task}" >&2; exit 1; }
         [[ "$(read_owner "$claim")" == "$owner" ]] || {
             echo "claim owner mismatch: ${task}" >&2
@@ -95,6 +110,10 @@ case "$operation" in
         echo "released ${task}"
         ;;
     recover)
+        if ! acquire_lock nonblock; then
+            echo "claim operation currently active: ${task}" >&2
+            exit 1
+        fi
         if [[ -f "$claim" ]]; then
             echo "complete claim is not recoverable: ${task}; use --release with its owner" >&2
             exit 1

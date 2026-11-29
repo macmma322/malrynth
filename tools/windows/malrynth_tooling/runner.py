@@ -9,7 +9,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from .config import BOOT_FAIL_MARKER, BOOT_OK_MARKER, MalrynthConfig
+from .config import BOOT_FAIL_MARKER, BOOT_OK_MARKER, M1A_OK_MARKER, MalrynthConfig
 from .discovery import find_ovmf, find_qemu
 from .util import format_fail, format_info, format_ok, strip_ansi
 
@@ -52,10 +52,10 @@ def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
 
 def _classify_output(content: str) -> str | None:
     """Apply the one boot correctness state machine used by every mode."""
-    lines = strip_ansi(content).splitlines()
-    if any(line.strip() == BOOT_FAIL_MARKER for line in lines):
+    lines = [line.strip() for line in strip_ansi(content).splitlines()]
+    if any(line == BOOT_FAIL_MARKER for line in lines):
         return "fail-marker"
-    if any(line.strip() == BOOT_OK_MARKER for line in lines):
+    if any(line == BOOT_OK_MARKER for line in lines) and any(line == M1A_OK_MARKER for line in lines):
         return "ok"
     return None
 
@@ -177,7 +177,7 @@ def run_qemu_boot(
             print("-------------------------")
 
         if result_status == "ok":
-            print(format_ok(f"boot succeeded in {duration:.2f}s: observed {BOOT_OK_MARKER}"))
+            print(format_ok(f"boot succeeded in {duration:.2f}s: observed {BOOT_OK_MARKER} and {M1A_OK_MARKER}"))
         elif result_status == "fail-marker":
             print(format_fail(f"kernel reported failure: observed {BOOT_FAIL_MARKER}"), file=sys.stderr)
         elif result_status == "process-exited":
@@ -185,7 +185,7 @@ def run_qemu_boot(
         elif result_status == "cancelled":
             print(format_fail("QEMU run cancelled before success marker"), file=sys.stderr)
         else:
-            print(format_fail(f"timed out after {timeout}s without observing {BOOT_OK_MARKER}"), file=sys.stderr)
+            print(format_fail(f"timed out after {timeout}s without observing {BOOT_OK_MARKER} and {M1A_OK_MARKER}"), file=sys.stderr)
         return BootRunnerResult(result_status, serial_log, cleaned, duration, run_directory)
     finally:
         if not retain_run_dir:

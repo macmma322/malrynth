@@ -6,7 +6,25 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMP="$(mktemp -d)"
 ONE="${TEMP}/worktree-one"
 TWO="${TEMP}/worktree-two"
+task_id="linked-task-${BASHPID}-${RANDOM}"
+interrupted_id="interrupted-${BASHPID}-${RANDOM}"
+live_id="live-claim-${BASHPID}-${RANDOM}"
+owner_one="linked-one-${BASHPID}-${RANDOM}"
+owner_two="linked-two-${BASHPID}-${RANDOM}"
+claim_root="$(git -C "$ROOT" rev-parse --path-format=absolute --git-common-dir)/malrynth-task-claims"
+claim_in() { local worktree="$1"; shift; (cd "$worktree" && "$ROOT/tools/claim-task" "$@"); }
 cleanup() {
+    if [[ -d "$ONE" && -f "${claim_root}/${task_id}" ]]; then
+        claim_in "$ONE" --release "$task_id" "$owner_one" >/dev/null 2>&1 || true
+        claim_in "$TWO" --release "$task_id" "$owner_two" >/dev/null 2>&1 || true
+    fi
+    rm -f \
+        "${claim_root}/.${task_id}.lock" \
+        "${claim_root}/.${interrupted_id}.lock" \
+        "${claim_root}/.${interrupted_id}.recover-owner.tmp.test" \
+        "${claim_root}/.${live_id}.lock" \
+        "${claim_root}/.${live_id}.live-owner.tmp.test" \
+        2>/dev/null || true
     git -C "$ROOT" worktree remove --force "$ONE" >/dev/null 2>&1 || true
     git -C "$ROOT" worktree remove --force "$TWO" >/dev/null 2>&1 || true
     rm -rf "$TEMP"
@@ -16,25 +34,44 @@ trap cleanup EXIT
 git -C "$ROOT" worktree add --detach "$ONE" HEAD >/dev/null
 git -C "$ROOT" worktree add --detach "$TWO" HEAD >/dev/null
 
-owner_one="linked-one-${BASHPID}-${RANDOM}"
-owner_two="linked-two-${BASHPID}-${RANDOM}"
-claim_in() { local worktree="$1"; shift; (cd "$worktree" && "$ROOT/tools/claim-task" "$@"); }
-claim_in "$ONE" linked-task "$owner_one" >/dev/null
-if claim_in "$TWO" linked-task "$owner_two" >/dev/null 2>&1; then
+claim_in "$ONE" "$task_id" "$owner_one" >/dev/null
+if claim_in "$TWO" "$task_id" "$owner_two" >/dev/null 2>&1; then
     echo 'linked worktrees accepted a duplicate claim' >&2
     exit 1
 fi
-if claim_in "$TWO" --release linked-task "$owner_two" >/dev/null 2>&1; then
+if claim_in "$TWO" --release "$task_id" "$owner_two" >/dev/null 2>&1; then
     echo 'wrong linked-worktree owner released a claim' >&2
     exit 1
 fi
-claim_in "$ONE" --release linked-task "$owner_one" >/dev/null
+claim_in "$ONE" --release "$task_id" "$owner_one" >/dev/null
 
-claim_root="$(git -C "$ONE" rev-parse --path-format=absolute --git-common-dir)/malrynth-task-claims"
+# A subsequent owner's claim must not be removable by a delayed release from the prior owner.
+claim_in "$TWO" "$task_id" "$owner_two" >/dev/null
+if claim_in "$ONE" --release "$task_id" "$owner_one" >/dev/null 2>&1; then
+    echo 'prior owner released a subsequent owner claim' >&2
+    exit 1
+fi
+claim_in "$TWO" --release "$task_id" "$owner_two" >/dev/null
+
 mkdir -p "$claim_root"
-printf 'partial=true\n' > "$claim_root/.interrupted.recover-owner.tmp.test"
-claim_in "$ONE" --recover interrupted recover-owner >/dev/null
-[[ ! -e "$claim_root/.interrupted.recover-owner.tmp.test" ]]
+printf 'partial=true\n' > "$claim_root/.${interrupted_id}.recover-owner.tmp.test"
+claim_in "$ONE" --recover "$interrupted_id" recover-owner >/dev/null
+[[ ! -e "$claim_root/.${interrupted_id}.recover-owner.tmp.test" ]]
+
+# Recovery must not delete a temporary record while a live claim operation holds the lock.
+if command -v flock >/dev/null 2>&1; then
+    (
+        exec 8>"$claim_root/.${live_id}.lock"
+        flock -x 8
+        printf 'live=true\n' > "$claim_root/.${live_id}.live-owner.tmp.test"
+        if claim_in "$ONE" --recover "$live_id" live-owner >/dev/null 2>&1; then
+            echo 'recovery removed a live claim temporary record' >&2
+            exit 1
+        fi
+        [[ -e "$claim_root/.${live_id}.live-owner.tmp.test" ]]
+    )
+    rm -f "$claim_root/.${live_id}.live-owner.tmp.test"
+fi
 
 SECURITY_REPO="${TEMP}/security-repo"
 git init -q "$SECURITY_REPO"
@@ -58,8 +95,38 @@ if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev
     echo 'staged security audit missed a credential-shaped value' >&2
     exit 1
 fi
+git -C "$SECURITY_REPO" reset -q -- staged.txt
+rm -f "$SECURITY_REPO/staged.txt"
+
+# Staged rename whose working-tree file has been sanitized must still be caught in the index.
+printf 'clean\n' > "$SECURITY_REPO/old-name.txt"
+git -C "$SECURITY_REPO" add old-name.txt
+git -C "$SECURITY_REPO" commit -q -m 'add rename source'
+git -C "$SECURITY_REPO" mv old-name.txt renamed.txt
+printf '%s\n' "$credential" > "$SECURITY_REPO/renamed.txt"
+git -C "$SECURITY_REPO" add renamed.txt
+printf 'sanitized\n' > "$SECURITY_REPO/renamed.txt"
+if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev/null 2>&1; then
+    echo 'staged security audit missed a credential-shaped value in a staged rename' >&2
+    exit 1
+fi
+git -C "$SECURITY_REPO" reset -q --hard HEAD
+
+# Staged secret deleted from the working tree must still be caught in the index.
+printf '%s\n' "$credential" > "$SECURITY_REPO/staged-deleted.txt"
+git -C "$SECURITY_REPO" add staged-deleted.txt
+rm -f "$SECURITY_REPO/staged-deleted.txt"
+if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev/null 2>&1; then
+    echo 'staged security audit missed a staged file deleted from the worktree' >&2
+    exit 1
+fi
+git -C "$SECURITY_REPO" reset -q -- staged-deleted.txt
 
 printf 'trailing-space \n' > "$SECURITY_REPO/whitespace.txt"
+if MALRYNTH_WORKFLOW_ROOT="$SECURITY_REPO" "$ROOT/tools/workflow" security-audit >/dev/null 2>&1; then
+    echo 'security audit missed an untracked whitespace error' >&2
+    exit 1
+fi
 git -C "$SECURITY_REPO" add whitespace.txt
 if git -C "$SECURITY_REPO" diff --cached --check >/dev/null 2>&1; then
     echo 'staged polish audit missed a whitespace error' >&2

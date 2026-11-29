@@ -19,7 +19,8 @@ from malrynth_tooling.panic import check_panic_path, evaluate_panic_output
 from malrynth_tooling.runner import BootRunnerResult
 
 
-VALID_PANIC = """KERNEL PANIC
+VALID_PANIC = """MALRYNTH_M1A_MEMORY_OK
+KERNEL PANIC
   at core/kernel/src/main.rs:244:9
 panic-test: this panic is intentional
 backtrace:
