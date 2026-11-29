@@ -45,10 +45,10 @@ reader can act on it) · **AUTHORITATIVE** (reviewed, versioned, maintained)
 Owners are **roles, not people** — there is currently one person. The roles exist so
 responsibility is assignable when there are more.
 
-The adoption checkpoint, canonical engineering policy, rotating agent roles, and lifecycle
-workflow mappings live in `docs/operations/ENGINEERING-ADOPTION.md`,
-`docs/operations/ENGINEERING-POLICY.md`, `docs/operations/AGENT-ROLES.md`, and
-`docs/operations/ENGINEERING-WORKFLOWS.md`.
+The adoption checkpoint, canonical engineering policy, rotating agent roles, lifecycle
+workflow mappings, and active execution board live in `docs/operations/ENGINEERING-ADOPTION.md`,
+`docs/operations/ENGINEERING-POLICY.md`, `docs/operations/AGENT-ROLES.md`,
+`docs/operations/ENGINEERING-WORKFLOWS.md`, and `docs/operations/EXECUTION-BOARD.md`.
 
 ## Developer entry points
 

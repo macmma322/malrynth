@@ -89,6 +89,16 @@ if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree >/d
 fi
 rm -f "$SECURITY_REPO/untracked.txt"
 
+printf '.env\n' > "$SECURITY_REPO/.gitignore"
+git -C "$SECURITY_REPO" add .gitignore
+git -C "$SECURITY_REPO" commit -q -m 'ignore dotenv'
+printf '%s\n' "$credential" > "$SECURITY_REPO/.env"
+if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree >/dev/null 2>&1; then
+    echo 'worktree security audit missed an ignored .env credential file' >&2
+    exit 1
+fi
+rm -f "$SECURITY_REPO/.env"
+
 printf '%s\n' "$credential" > "$SECURITY_REPO/staged.txt"
 git -C "$SECURITY_REPO" add staged.txt
 if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev/null 2>&1; then

@@ -136,6 +136,10 @@ A subsequent PR #2 review on `554761f` raised 12 findings, all addressed on this
   untracked whitespace errors.
 - `docs/operations/ENGINEERING-POLICY.md` documents the POSIX-only adoption gate scope relative
   to Windows `malrynth.py test`, and `docs/architecture/SYSTEM-OVERVIEW.md` reflects M1A.
+- On the combined integration candidate `feature/m1c-hardware-readiness`, `tools/scan-secrets --worktree`
+  additionally inspects Git-ignored credential-named paths (`.env`, `*.pem`, `id_ed25519`, `secrets.toml`,
+  excluding build output directories) with a `.env` regression case in `tests/test-engineering-tools.sh`,
+  and `manifests/capabilities.toml` updates `malrynth-local-tools` to `5d8d83f7095dce93c267639b6a0acbbd6fb5cfc8`.
 
 ## Remaining work and blockers
 
