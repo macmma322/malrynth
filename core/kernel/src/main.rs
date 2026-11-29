@@ -1,14 +1,12 @@
-//! The Malrynth kernel — M0.
+//! The Malrynth kernel — M1A physical-memory ownership.
 //!
-//! # Scope of M0
+//! # Scope of the current stage
 //!
-//! M0 proves exactly one thing: that firmware can hand control to Malrynth Boot, which can
-//! load and enter a genuinely separate Malrynth kernel image on bare metal, and that the
-//! kernel can validate the handoff and report diagnostics.
+//! M1A proves that the kernel can validate the handoff, canonicalize physical ownership, reserve
+//! allocator metadata, run deterministic frame allocation self-checks, and report diagnostics.
 //!
-//! There is deliberately **no** memory manager, allocator, interrupt handling, scheduler,
-//! process model, filesystem, network stack or graphics here. Those are M1–M6. Adding any
-//! of them now would be scaffolding without a specification behind it.
+//! There is deliberately no page-table owner, interrupt handling, scheduler, process model,
+//! filesystem, network stack, or graphics here. Those are later M1–M6 stages.
 //!
 //! # State on entry
 //!

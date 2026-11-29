@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Boots the Malrynth M0 image under QEMU and asserts the exact success marker.
+# Boots the current Malrynth image under QEMU and asserts the M0 and M1A success markers.
 #
 # This is the boot smoke test. Its contract:
 #
 #   * QEMU is started headless with serial captured to a file.
-#   * The log is polled for the success marker, the failure marker, or a timeout.
+#   * The log is polled for the failure marker, both success markers, or a timeout.
 #   * QEMU is terminated deterministically in every path, including on interrupt.
-#   * Exit status is 0 ONLY if the success marker appeared AND the failure marker did not.
+#   * Exit status is 0 ONLY if both success markers appeared AND the failure marker did not.
 #
 # It must never pass merely because QEMU exited: a firmware that drops to the UEFI shell
 # also "exits cleanly", and so does a triple fault with -no-reboot.
@@ -89,18 +89,24 @@ if [[ "${INTERACTIVE}" == "1" ]]; then
     exec qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial mon:stdio
 fi
 
-info "booting Malrynth M0 under QEMU (timeout ${TIMEOUT}s)"
+info "booting Malrynth M1A under QEMU (timeout ${TIMEOUT}s)"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "file:${SERIAL_LOG}" \
     >"${BUILD_DIR}/qemu.stderr" 2>&1 &
 QEMU_PID=$!
 
+clean_serial() {
+    sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${SERIAL_LOG}" 2>/dev/null || true
+}
+
 result="timeout"
 deadline=$(( SECONDS + TIMEOUT ))
 while (( SECONDS < deadline )); do
-    if grep -qF "${BOOT_FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+    cleaned_log="$(clean_serial)"
+    if grep -qxF "${BOOT_FAIL_MARKER}" <<< "${cleaned_log}"; then
         result="fail-marker"; break
     fi
-    if grep -qF "${BOOT_OK_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+    if grep -qxF "${BOOT_OK_MARKER}" <<< "${cleaned_log}" \
+        && grep -qxF "${M1A_OK_MARKER}" <<< "${cleaned_log}"; then
         result="ok"; break
     fi
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -123,7 +129,7 @@ fi
 
 case "${result}" in
     ok)
-        ok "boot succeeded: observed ${BOOT_OK_MARKER}"
+        ok "boot succeeded: observed ${BOOT_OK_MARKER} and ${M1A_OK_MARKER}"
         exit 0 ;;
     fail-marker)
         fail "kernel reported failure: observed ${BOOT_FAIL_MARKER}"
@@ -132,6 +138,6 @@ case "${result}" in
         fail "QEMU exited without emitting any marker (see ${BUILD_DIR}/qemu.stderr)"
         exit 1 ;;
     timeout)
-        fail "timed out after ${TIMEOUT}s without observing ${BOOT_OK_MARKER}"
+        fail "timed out after ${TIMEOUT}s without observing ${BOOT_OK_MARKER} and ${M1A_OK_MARKER}"
         exit 1 ;;
 esac

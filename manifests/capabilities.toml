@@ -1,0 +1,56 @@
+# Malrynth-specific capability profile. This is an admission record, not an installer.
+schema_version = 1
+project = "malrynth"
+profile_status = "verified"
+
+[[capability]]
+name = "malrynth-local-tools"
+source = "repository"
+revision = "a82f5f64dc9d880f85723f064b786393e946bc78"
+license = "none selected (project policy)"
+permissions = "read-only workspace checks; shared task claims in .git/malrynth-task-claims; disposable probe artifacts in temporary directories"
+providers = ["all"]
+status = "active"
+verification = "tools/check-adoption and tools/test at a82f5f64dc9d880f85723f064b786393e946bc78"
+network = "none for read-only checks"
+cost = "none"
+rollback = "remove the project-local adoption files"
+
+[[capability]]
+name = "vercel-skills"
+source = "https://github.com/vercel-labs/skills"
+revision = "1.9.1"
+license = "MIT"
+permissions = "none (guidance-only; not installed)"
+providers = ["Codex", "Claude Code", "Gemini CLI"]
+status = "guidance-only"
+verification = "not activated in Malrynth"
+network = "may access GitHub or a package registry"
+cost = "existing subscription or local runtime only"
+rollback = "remove project-local manager and lock files"
+
+[[capability]]
+name = "skillfish"
+source = "https://github.com/knoxgraeme/skillfish"
+revision = "1.0.39"
+license = "AGPL-3.0"
+permissions = "none (guidance-only; not installed)"
+providers = ["multiple CLI agents"]
+status = "guidance-only"
+verification = "not activated in Malrynth"
+network = "may access GitHub or a package registry"
+cost = "existing subscription or local runtime only"
+rollback = "remove project-local manager and lock files"
+
+[[capability]]
+name = "gitleaks"
+source = "https://github.com/gitleaks/gitleaks"
+revision = "not pinned"
+license = "review required before activation"
+permissions = "none (rejected)"
+providers = ["all"]
+status = "rejected"
+verification = "existing tools/scan-secrets covers current repository controls"
+network = "local binary preferred"
+cost = "none"
+rollback = "none"

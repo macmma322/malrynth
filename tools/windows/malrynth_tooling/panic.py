@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .build import build_image
-from .config import BOOT_FAIL_MARKER, BOOT_OK_MARKER, MalrynthConfig
+from .config import BOOT_FAIL_MARKER, BOOT_OK_MARKER, M1A_OK_MARKER, MalrynthConfig
 from .runner import run_qemu_boot
 from .util import format_fail, format_info, format_ok
 
@@ -27,9 +27,11 @@ class PanicOutputResult:
 
 def evaluate_panic_output(output: str) -> PanicOutputResult:
     """Evaluate the same serial-output contract as Linux ``tools/check-panic-path``."""
+    output = output.replace("\r\n", "\n").replace("\r", "")
     frames = len(FRAME_PATTERN.findall(output))
     checks = {
         "panic reached": re.search(r"^KERNEL PANIC", output, re.MULTILINE) is not None,
+        "M1A marker emitted": re.search(rf"^{re.escape(M1A_OK_MARKER)}$", output, re.MULTILINE) is not None,
         "source location": re.search(r"^  at .*\.rs:\d+:\d+", output, re.MULTILINE) is not None,
         "panic message": re.search(
             r"^\s*panic-test: this panic is intentional\s*$", output, re.MULTILINE

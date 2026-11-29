@@ -26,10 +26,36 @@ class TestRunner(unittest.TestCase):
             run_qemu_boot(memory_mib=0, custom_command=[sys.executable, "-c", "pass"])
 
     def test_marker_classification_requires_complete_logical_lines(self) -> None:
-        self.assertEqual(_classify_output("MALRYNTH_M0_BOOT_OK\r\n"), "ok")
-        self.assertEqual(_classify_output("\x1b[32mMALRYNTH_M0_BOOT_OK\x1b[0m\n"), "ok")
-        self.assertIsNone(_classify_output("NOT_MALRYNTH_M0_BOOT_OK_BOGUS\n"))
+        self.assertEqual(
+            _classify_output("MALRYNTH_M1A_MEMORY_OK\r\nMALRYNTH_M0_BOOT_OK\r\n"), "ok"
+        )
+        self.assertEqual(
+            _classify_output(
+                "\x1b[32mMALRYNTH_M1A_MEMORY_OK\x1b[0m\n\x1b[32mMALRYNTH_M0_BOOT_OK\x1b[0m\n"
+            ),
+            "ok",
+        )
+        self.assertIsNone(_classify_output("MALRYNTH_M0_BOOT_OK\r\n"))
+        self.assertIsNone(_classify_output("MALRYNTH_M1A_MEMORY_OK\r\n"))
+        self.assertIsNone(_classify_output("NOT_MALRYNTH_M0_BOOT_OK_BOGUS\nMALRYNTH_M1A_MEMORY_OK\n"))
+        self.assertIsNone(_classify_output("MALRYNTH_M0_BOOT_OK\nPREFIX_MALRYNTH_M1A_MEMORY_OK\n"))
         self.assertIsNone(_classify_output("prefix MALRYNTH_M0_BOOT_FAIL suffix\n"))
+
+    def test_m0_marker_alone_without_m1a_fails_boot(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="malrynth missing m1a ") as temp_dir:
+            serial_log = Path(temp_dir) / "serial.log"
+            script = (
+                "from pathlib import Path; "
+                f"Path(r'{serial_log}').write_text('MALRYNTH_M0_BOOT_OK\\n')"
+            )
+            res = run_qemu_boot(
+                timeout=5.0,
+                quiet=True,
+                custom_command=[sys.executable, "-c", script],
+                serial_log_override=serial_log,
+            )
+            self.assertFalse(res.is_success)
+            self.assertEqual(res.status, "process-exited")
 
     def test_late_failure_during_teardown_overrides_observed_success(self) -> None:
         with tempfile.TemporaryDirectory(prefix="malrynth final classification ") as temp_dir:
@@ -37,7 +63,7 @@ class TestRunner(unittest.TestCase):
             serial_log = root / "serial.log"
             script = (
                 "import time; from pathlib import Path; "
-                f"Path(r'{serial_log}').write_text('MALRYNTH_M0_BOOT_OK\\n'); time.sleep(60)"
+                f"Path(r'{serial_log}').write_text('MALRYNTH_M1A_MEMORY_OK\\nMALRYNTH_M0_BOOT_OK\\n'); time.sleep(60)"
             )
 
             def append_failure(proc) -> None:
@@ -65,7 +91,7 @@ class TestRunner(unittest.TestCase):
             script = "import time; time.sleep(60)"
 
             def append_success(proc) -> None:
-                serial_log.write_text("MALRYNTH_M0_BOOT_OK\n", encoding="utf-8")
+                serial_log.write_text("MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M0_BOOT_OK\n", encoding="utf-8")
                 proc.kill()
                 proc.wait()
 
@@ -91,6 +117,7 @@ class TestRunner(unittest.TestCase):
                 f"log_path = r'{serial_log}'\n"
                 "with open(log_path, 'a', encoding='utf-8') as f:\n"
                 "    f.write('Booting Malrynth OS...\\n')\n"
+                "    f.write('MALRYNTH_M1A_MEMORY_OK\\n')\n"
                 "    f.write('MALRYNTH_M0_BOOT_OK\\n')\n"
                 "time.sleep(1.0)\n",
                 encoding="utf-8",
@@ -138,7 +165,7 @@ class TestRunner(unittest.TestCase):
             serial_log = Path(temp_dir) / "serial.log"
             script = (
                 "from pathlib import Path; "
-                f"Path(r'{serial_log}').write_text('MALRYNTH_M0_BOOT_OK\\nMALRYNTH_M0_BOOT_FAIL\\n')"
+                f"Path(r'{serial_log}').write_text('MALRYNTH_M1A_MEMORY_OK\\nMALRYNTH_M0_BOOT_OK\\nMALRYNTH_M0_BOOT_FAIL\\n')"
             )
             res = run_qemu_boot(
                 timeout=5.0,
@@ -224,7 +251,7 @@ class TestRunner(unittest.TestCase):
                 log = root / f"serial-{index}.log"
                 script = (
                     "from pathlib import Path; "
-                    f"Path(r'{log}').write_text('MALRYNTH_M0_BOOT_OK\\n')"
+                    f"Path(r'{log}').write_text('MALRYNTH_M1A_MEMORY_OK\\nMALRYNTH_M0_BOOT_OK\\n')"
                 )
                 results.append(run_qemu_boot(
                     timeout=5.0,
@@ -262,7 +289,7 @@ class TestRunner(unittest.TestCase):
                 log = root / f"concurrent-{index}.log"
                 script = (
                     "import time; from pathlib import Path; "
-                    f"Path(r'{log}').write_text('MALRYNTH_M0_BOOT_OK\\n'); time.sleep(0.5)"
+                    f"Path(r'{log}').write_text('MALRYNTH_M1A_MEMORY_OK\\nMALRYNTH_M0_BOOT_OK\\n'); time.sleep(0.5)"
                 )
                 return run_qemu_boot(
                     timeout=5.0,

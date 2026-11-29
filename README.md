@@ -26,10 +26,10 @@ Linux is a development host, a compatibility target, and a source of architectur
 
 ---
 
-## Status: M0 complete
+## Status: M1A integrated, M1B next
 
-Malrynth currently boots and prints diagnostics. That is all, and the documentation is
-careful never to claim more.
+Malrynth currently boots through the M1A physical-memory ownership stage and prints bounded
+allocator diagnostics. Virtual memory, interrupts, timers, and SMP remain future M1 stages.
 
 ```
 MALRYNTH KERNEL
@@ -46,13 +46,14 @@ MALRYNTH_M0_BOOT_OK
 ```
 
 **Implemented:** a UEFI loader that validates and places an ELF64 kernel image, a versioned
-`#[repr(C)]` boot handoff ABI, `ExitBootServices`, memory-map normalisation, framebuffer and
-ACPI RSDP discovery, a kernel entry point with a 16550 UART console, and a deterministic
-QEMU boot test whose failure detection is itself verified.
+`#[repr(C)]` boot handoff ABI, `ExitBootServices`, canonical memory-map normalisation,
+reserved-wins physical ownership, allocator metadata reservation, deterministic frame
+allocation and release accounting, framebuffer and ACPI RSDP discovery, a kernel entry point
+with a 16550 UART console, and deterministic QEMU boot and M1A self-checks.
 
-**Not implemented:** memory management, paging, interrupts, scheduling, user mode, processes,
-capabilities, IPC, drivers, filesystems, networking, graphics, and every application. See the
-[roadmap](docs/roadmap/README.md).
+**Not implemented:** page tables, higher-half execution, interrupts, scheduling, user mode,
+processes, capabilities, IPC, drivers, filesystems, networking, graphics, and every
+application. See the [roadmap](docs/roadmap/README.md).
 
 ## Quick start
 

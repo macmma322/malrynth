@@ -38,7 +38,7 @@ info "booting the panic-test kernel (expected to FAIL)"
 
 LOG="${BUILD_DIR}/serial.log"
 [[ -f "${LOG}" ]] || die "no serial log produced"
-CLEAN="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' "${LOG}")"
+CLEAN="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${LOG}")"
 
 failures=0
 expect() {  # expect <description> <grep-pattern>
@@ -49,11 +49,12 @@ reject() {
 }
 
 expect "panic reported"                 '^KERNEL PANIC'
+expect "M1A marker emitted"              "^${M1A_OK_MARKER}\$"
 expect "panic source location reported" '^  at .*\.rs:[0-9]+:[0-9]+'
 expect "panic message reported"         'panic-test: this panic is intentional'
 expect "backtrace printed"              '^backtrace:'
-expect "failure marker emitted"         "${BOOT_FAIL_MARKER}"
-reject "success marker NOT emitted"     "${BOOT_OK_MARKER}"
+expect "failure marker emitted"         "^${BOOT_FAIL_MARKER}\$"
+reject "success marker NOT emitted"     "^${BOOT_OK_MARKER}\$"
 
 # A single frame would mean the walk failed immediately; a real chain has several.
 frames=$(grep -cE '^[[:space:]]*#[0-9]+[[:space:]]+0x[0-9a-f]{16}[[:space:]]*$' <<< "${CLEAN}" || true)
