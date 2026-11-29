@@ -415,8 +415,11 @@ def create_mock_image(plan: UsbPlan) -> Path:
         f"target={plan.target}",
         f"size_bytes={plan.size_bytes}",
     ]
+    image_created = False
+    sidecar_created = False
     try:
         with plan.image.open("xb") as image:
+            image_created = True
             if plan.esp_dir is not None:
                 assert plan.loader_path is not None and plan.kernel_path is not None
                 loader_bytes = plan.loader_path.read_bytes()
@@ -428,17 +431,23 @@ def create_mock_image(plan: UsbPlan) -> Path:
             else:
                 image.truncate(plan.size_bytes)
                 records.append("layout=raw-mock")
+        digest = _sha256_file(plan.image)
+        records.append(f"sha256={digest}")
+        with sidecar.open("x", encoding="utf-8") as sidecar_file:
+            sidecar_created = True
+            sidecar_file.write("\n".join(records) + "\n")
     except Exception:
-        try:
-            plan.image.unlink(missing_ok=True)
-        except OSError:
-            pass
+        if sidecar_created:
+            try:
+                sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if image_created:
+            try:
+                plan.image.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
-
-    digest = _sha256_file(plan.image)
-    records.append(f"sha256={digest}")
-    with sidecar.open("x", encoding="utf-8") as sidecar_file:
-        sidecar_file.write("\n".join(records) + "\n")
     return sidecar
 
 

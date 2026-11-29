@@ -26,11 +26,11 @@ milestone is implemented merely because it is documented.
 - Pull request: [#2](https://github.com/macmma322/malrynth/pull/2), open against `main`.
 - At the initial inspection there was no pull request for the branch, and no review requests
   were reported by `gh pr status`.
-- Implemented stage: M1A physical-memory ownership. The source validates and canonicalizes the
-  bounded handoff map, reserves kernel, boot-info, framebuffer, and allocator metadata ranges,
-  initializes a deterministic bitmap allocator, and emits `MALRYNTH_M1A_MEMORY_OK` after a live
-  allocation/free accounting self-check. M1B page tables are next. User mode, capabilities,
-  IPC, drivers, filesystems, networking, graphics, and applications remain unimplemented.
+- Implemented stages: M1A physical-memory ownership, M1B higher-half page tables with W^X alias
+  checks, and M1C descriptor tables with guarded IST1 exception handling. The loader/kernel ABI
+  is version 3 with checked wire enum decoding and the ELF loader has bounded arithmetic and
+  entry-point validation. User mode, capabilities, IPC, drivers, filesystems, networking,
+  graphics, and applications remain unimplemented.
 - Host evidence: Ubuntu 26.04.1, Linux 7.0.0-43-generic, x86-64, 12 CPUs, 22 GiB RAM,
   VT-x, Rust 1.97.1, QEMU 10.2.1, KVM available. The repository is on `fuseblk` with
   `core.fileMode=false`.
@@ -97,12 +97,12 @@ The project-local acceptance checks are:
    the adoption files.
 
 The historical pre-reconciliation baseline passed the M0-only checks, but it is not evidence
-for the current M1A tree. The reconciled branch now passes `./tools/test`, including the
-adoption and linked-worktree regression gates, formatting, all Clippy targets, five ABI tests,
-six loader-map tests, eleven allocator tests, release build, three QEMU boots with both
-`MALRYNTH_M0_BOOT_OK` and `MALRYNTH_M1A_MEMORY_OK`, panic-path verification with six frames,
-and reproducibility across build paths. `tools/scan-secrets --worktree` and `--staged` both
-pass. Windows contract tests remain to be run on the native workstation.
+for the current M1C tree. The integration candidate passes `./tools/test`, including adoption
+and linked-worktree regressions, formatting, Clippy for normal, panic-test, and fault-test
+builds, 6 ABI tests, 10 loader/ELF tests, 30 kernel tests, three M1C QEMU boots, M1C
+panic-path verification, and reproducibility across build paths. The ten-case M1C fault suite
+and Linux-host Windows tooling unit tests also pass. `tools/scan-secrets --worktree` and
+`--staged` both pass. Native Windows execution and physical hardware remain pending.
 
 ## Independent review
 
@@ -143,7 +143,8 @@ A subsequent PR #2 review on `554761f` raised 12 findings, all addressed on this
 
 ## Remaining work and blockers
 
-- Maintainer review and merge authorization remain pending on PR #2.
+- Maintainer review and merge authorization remain pending on PR #2. The integration candidate
+  is pushed as `feature/m1c-hardware-readiness`.
 - Windows-native validation remains a separate handoff because this laptop cannot provide the
   unavailable workstation. Existing Windows tooling and CI were preserved.
 - Physical hardware, firmware, USB, installer, secure boot, signing, updates, and user-mode
@@ -151,6 +152,6 @@ A subsequent PR #2 review on `554761f` raised 12 findings, all addressed on this
 
 ## Next actionable Malrynth task
 
-After this branch is reviewed, begin M1B virtual-memory and page-table architecture on a fresh
-task claim, beginning with ADR-0006, the M1A ownership contract, and host invariants before
-architecture-specific page-table implementation.
+After this branch is reviewed, begin M1D local APIC discovery and timer architecture on a fresh
+task claim. Keep M1E MADT topology as the dependency for I/O APIC routing and preserve the
+physical USB and firmware restrictions.

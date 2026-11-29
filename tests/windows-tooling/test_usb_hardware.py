@@ -16,6 +16,7 @@ if str(_tools_dir) not in sys.path:
     sys.path.insert(0, str(_tools_dir))
 
 from malrynth_tooling.hardware import compatibility_profile, inspect_hardware
+import malrynth_tooling.usb as usb
 from malrynth_tooling.usb import create_mock_image, plan_usb_image, verify_mock_image
 
 
@@ -105,6 +106,21 @@ class TestUsbHardware(unittest.TestCase):
             self.assertEqual(verified["layout"], "raw-mock")
             with self.assertRaises(FileExistsError):
                 create_mock_image(plan)
+
+    def test_mock_image_cleans_up_after_hash_failure_and_preserves_existing_sidecar(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "image.bin"
+            plan = plan_usb_image(image, "mock://cleanup", 1)
+            with patch.object(usb, "_sha256_file", side_effect=OSError("hash failed")):
+                with self.assertRaises(OSError):
+                    create_mock_image(plan)
+            self.assertFalse(image.exists())
+
+            sidecar = image.with_suffix(image.suffix + ".mock-target")
+            sidecar.write_text("keep\n", encoding="utf-8")
+            with self.assertRaises(FileExistsError):
+                create_mock_image(plan)
+            self.assertEqual(sidecar.read_text(encoding="utf-8"), "keep\n")
 
     def test_gpt_fat32_esp_mock_image_creation_and_verification(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
