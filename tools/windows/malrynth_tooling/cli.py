@@ -11,10 +11,12 @@ from pathlib import Path
 from .build import build_image
 from .config import MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
 from .doctor import run_doctor
+from .hardware import compatibility_profile, inspect_hardware
 from .pe_diff import diff_pe
 from .pe_inspect import format_pe_report, inspect_pe
 from .panic import check_panic_path
 from .runner import run_qemu_boot
+from .usb import create_mock_image, plan_usb_image
 from .util import format_fail, format_info, format_ok, format_warn
 from .verify import validate_kernel_elf, validate_loader_pe
 
@@ -84,6 +86,41 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_check_panic_path(args: argparse.Namespace) -> int:
     return check_panic_path(timeout=args.timeout)
+
+
+def cmd_hardware_inspect(args: argparse.Namespace) -> int:
+    inventory = inspect_hardware()
+    result = {"inventory": inventory, "compatibility": compatibility_profile(inventory)}
+    if args.json:
+        import json
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(f"platform: {inventory['platform']}")
+        print(f"system: {inventory['system']} {inventory['release']}")
+        print(f"machine: {inventory['machine']}")
+        print(f"cpu_count: {inventory['cpu_count']}")
+        print(f"memory_bytes: {inventory['memory_bytes']}")
+        print(f"compatibility: {result['compatibility']['status']}")
+    return 0
+
+
+def cmd_usb_create(args: argparse.Namespace) -> int:
+    try:
+        plan = plan_usb_image(Path(args.image), args.mock_target, args.size_mib)
+        print(f"image: {plan.image}")
+        print(f"target: {plan.target}")
+        print(f"size_bytes: {plan.size_bytes}")
+        print("destructive: false")
+        if args.dry_run:
+            print("mode: dry-run")
+            return 0
+        sidecar = create_mock_image(plan)
+        print(f"created: {plan.image}")
+        print(f"mock_target_record: {sidecar}")
+        return 0
+    except (FileExistsError, OSError, ValueError) as error:
+        print(format_fail(f"USB image operation refused: {error}"), file=sys.stderr)
+        return 1
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -212,6 +249,17 @@ def main(argv: list[str] | None = None) -> int:
     p_panic = subparsers.add_parser("check-panic-path", help="Validate deliberate kernel panic diagnostics")
     p_panic.add_argument("--timeout", type=float, default=60.0, help="Panic boot timeout in seconds")
     p_panic.set_defaults(func=cmd_check_panic_path)
+
+    p_hardware = subparsers.add_parser("hardware-inspect", help="Read-only host inventory and compatibility profile")
+    p_hardware.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_hardware.set_defaults(func=cmd_hardware_inspect)
+
+    p_usb = subparsers.add_parser("usb-create", help="Create a disposable mock USB image")
+    p_usb.add_argument("--image", required=True, help="New disposable image path")
+    p_usb.add_argument("--size-mib", type=int, default=512, help="Image size in MiB")
+    p_usb.add_argument("--mock-target", required=True, help="Required mock:// target identifier")
+    p_usb.add_argument("--dry-run", action="store_true", help="Plan only, create no files")
+    p_usb.set_defaults(func=cmd_usb_create)
 
     # pe-inspect
     p_pe_inspect = subparsers.add_parser("pe-inspect", help="Inspect structural PE/COFF header of a binary")
