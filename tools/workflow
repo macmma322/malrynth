@@ -16,7 +16,7 @@ case "$name" in
     doctor) exec "$ROOT/tools/doctor" ;;
     discover) "$ROOT/tools/status"; find "$ROOT/docs/roadmap" "$ROOT/docs/adr" -maxdepth 1 -type f | sort ;;
     skill-audit) exec "$ROOT/tools/check-adoption" --manifest-only ;;
-    polish-audit) cargo fmt --all -- --check; git -C "$ROOT" diff --check ;;
+    polish-audit) cargo fmt --all -- --check; git -C "$ROOT" diff --check; git -C "$ROOT" diff --cached --check ;;
     security-audit)
         "$ROOT/tools/scan-secrets" --worktree
         "$ROOT/tools/scan-secrets" --staged

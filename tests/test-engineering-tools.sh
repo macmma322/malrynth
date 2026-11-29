@@ -59,4 +59,11 @@ if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev
     exit 1
 fi
 
+printf 'trailing-space \n' > "$SECURITY_REPO/whitespace.txt"
+git -C "$SECURITY_REPO" add whitespace.txt
+if git -C "$SECURITY_REPO" diff --cached --check >/dev/null 2>&1; then
+    echo 'staged polish audit missed a whitespace error' >&2
+    exit 1
+fi
+
 echo 'engineering tool regressions passed'

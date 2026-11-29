@@ -89,7 +89,7 @@ if [[ "${INTERACTIVE}" == "1" ]]; then
     exec qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial mon:stdio
 fi
 
-info "booting Malrynth M0 under QEMU (timeout ${TIMEOUT}s)"
+info "booting Malrynth M1A under QEMU (timeout ${TIMEOUT}s)"
 qemu-system-x86_64 "${QEMU_ARGS[@]}" -serial "file:${SERIAL_LOG}" \
     >"${BUILD_DIR}/qemu.stderr" 2>&1 &
 QEMU_PID=$!
