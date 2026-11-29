@@ -15,17 +15,22 @@ milestone is implemented merely because it is documented.
 
 ## Current Malrynth state
 
-- Checkout before adoption: `docs/platform-foundation` at `a3ce182`, clean, two commits
-  behind its remote tracking branch.
+- Pre-reconciliation adoption tip: `eff67b8`, clean, four commits ahead and 38 commits
+  behind the then-current remote `main`.
+- Current remote base: `origin/main` at `455c7b1`.
+- Reconciliation merge: `8e80e3f`, preserving the adoption commits and the integrated M1A
+  implementation. Backup refs `backup/engineering-framework-adoption-eff67b88` and
+  `backup/main-455c7b1` preserve the pre-merge tips.
 - Adoption branch: `feature/engineering-framework-adoption`.
-- Integration branch: `main`, currently at local `7a421b4`.
 - Worktrees discovered: `/media/Data/Malrynth` and `/media/Data/Malrynth-Codex-R0`.
 - Pull request: [#2](https://github.com/macmma322/malrynth/pull/2), open against `main`.
 - At the initial inspection there was no pull request for the branch, and no review requests
   were reported by `gh pr status`.
-- Implemented milestone: M0 boot and diagnostics. The source and roadmap confirm that memory
-  management, user mode, capabilities, IPC, drivers, filesystems, networking, graphics, and
-  applications remain unimplemented.
+- Implemented stage: M1A physical-memory ownership. The source validates and canonicalizes the
+  bounded handoff map, reserves kernel, boot-info, framebuffer, and allocator metadata ranges,
+  initializes a deterministic bitmap allocator, and emits `MALRYNTH_M1A_MEMORY_OK` after a live
+  allocation/free accounting self-check. M1B page tables are next. User mode, capabilities,
+  IPC, drivers, filesystems, networking, graphics, and applications remain unimplemented.
 - Host evidence: Ubuntu 26.04.1, Linux 7.0.0-43-generic, x86-64, 12 CPUs, 22 GiB RAM,
   VT-x, Rust 1.97.1, QEMU 10.2.1, KVM available. The repository is on `fuseblk` with
   `core.fileMode=false`.
@@ -50,13 +55,17 @@ milestone is implemented merely because it is documented.
   independent-review boundary.
 - `manifests/capabilities.toml` records one active local capability, two guidance-only
   managers from the reviewed framework, and one rejected duplicate secret scanner.
-- `tools/claim-task` atomically claims a task identifier in Git's private metadata directory.
-  It refuses duplicate claims and supports an explicit release.
+- `tools/claim-task` atomically claims a task identifier in the repository's shared Git common
+  directory, which is visible to linked worktrees. Each claim has a unique owner token,
+  owner-checked release, and recovery for interrupted temporary records. Separate clones or
+  machines do not share this metadata and require an external coordination system.
 - `tools/workflow` maps lifecycle names to existing read-only project checks and labels
   unsupported provider/session operations as guidance-only.
-- `tools/check-adoption` validates adapters, policy references, the capability manifest, the
-  recorded framework revision strings, and duplicate-claim rejection. `tools/test` runs it as
-  an adoption gate.
+- `tools/check-adoption` validates adapters, policy references, explicit capability admission
+  fields without assertion statements, invalid task identifiers, duplicate claims, owner-safe
+  release, and interrupted-claim recovery. `tools/test` runs it as an adoption gate.
+- `tests/test-engineering-tools.sh` uses two actual linked worktrees to exercise duplicate
+  claim rejection and checks staged and untracked credential-shaped files in disposable repos.
 
 ## Provider and capability evidence
 
@@ -77,20 +86,20 @@ credential cache was activated by this adoption.
 The project-local acceptance checks are:
 
 1. `tools/check-adoption` confirms all three adapters contain the canonical policy reference
-   and parses the capability manifest. Codex instruction loading is separately smoke-tested.
-2. `tools/claim-task` accepts one synthetic claim and rejects a duplicate.
+   and parses the capability manifest with explicit conditionals. Codex instruction loading is
+   separately smoke-tested.
+2. `tools/claim-task` accepts one synthetic claim, rejects duplicates and wrong-owner release,
+   rejects traversal and special-directory identifiers, and recovers interrupted records.
 3. The role matrix names an independent reviewer and keeps the reviewer read-only by policy.
 4. `tools/workflow` exposes the lifecycle mappings and labels guidance-only operations.
 5. Existing `tools/doctor` and `tools/test` remain the canonical build and verification paths.
 6. `tools/scan-secrets` remains the local secret control, with no private workstation data in
    the adoption files.
 
-Baseline before adoption passed `./tools/doctor` and `./tools/test --skip-boot`. The latter
-passed formatting, ABI and host Clippy, loader and kernel Clippy including `panic-test`, five
-ABI tests, and a release build. Final `./tools/test` passed the adoption gate, formatting,
-all Clippy targets, five ABI tests, the release build, three consecutive QEMU boots, the
-panic path with six frames and symbol resolution, and reproducibility across build paths.
-Final `./tools/scan-secrets` passed with no findings.
+The historical pre-reconciliation baseline passed the M0-only checks, but it is not evidence
+for the current M1A tree. Current-branch verification is recorded only after the reconciled
+M1A suite, including host allocator tests, M1A boot markers, QEMU boots, and Windows contract
+tests, completes.
 
 ## Independent review
 
@@ -105,12 +114,12 @@ Fresh `git archive HEAD` extraction reports mode `775` for all three tools and p
 
 - Maintainer review and merge authorization remain pending on PR #2.
 - Windows-native validation remains a separate handoff because this laptop cannot provide the
-  unavailable workstation. No Windows workflow was replaced.
+  unavailable workstation. Existing Windows tooling and CI were preserved.
 - Physical hardware, firmware, USB, installer, secure boot, signing, updates, and user-mode
   capability enforcement remain roadmap work.
 
 ## Next actionable Malrynth task
 
-After this branch is reviewed, resume the highest-priority M1 physical-memory item on a fresh
-task claim, beginning with its accepted ADRs, dependency graph, and targeted host tests before
-any architecture-specific implementation.
+After this branch is reviewed, begin M1B virtual-memory and page-table architecture on a fresh
+task claim, beginning with ADR-0006, the M1A ownership contract, and host invariants before
+architecture-specific page-table implementation.

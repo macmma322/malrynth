@@ -56,7 +56,9 @@ validation are separate claims.
 
 Before resuming work, inspect the branch, dirty tree, worktrees, ownership, roadmap item,
 open review, dependencies, and acceptance criteria. Claim a shared task with `tools/claim-task`
-before editing. A claim is coordination evidence and does not grant permissions.
+before editing. Claims are shared across linked worktrees through the repository's common Git
+directory. Separate clones and machines do not share claims and require an external
+coordination system. A claim is coordination evidence and does not grant permissions.
 
 ## Roles and routing
 

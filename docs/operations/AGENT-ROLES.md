@@ -1,5 +1,7 @@
 # Malrynth agent roles
 
+**Status:** LOCKED for project coordination.
+
 These are functional assignments for one initiative. They are instantiated only when the
 task needs them, with explicit file ownership and a separate review pass.
 

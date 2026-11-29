@@ -1,36 +1,121 @@
 #!/usr/bin/env bash
-# Atomically claim a task identifier for the current worktree/session.
-# Usage: tools/claim-task <task-id> [owner] | tools/claim-task --release <task-id> [owner]
+# Claim a task in metadata shared by every linked worktree of this repository.
+# Usage: tools/claim-task <task-id> [owner] | tools/claim-task --release|--recover <task-id> [owner]
 set -Eeuo pipefail
+
 ROOT="$(git rev-parse --show-toplevel)"
-CLAIM_ROOT="${MALRYNTH_CLAIM_DIR:-$(git -C "${ROOT}" rev-parse --git-path malrynth-task-claims)}"
-usage() { printf 'usage: %s <task-id> [owner] | %s --release <task-id> [owner]\n' "$0" "$0" >&2; exit 2; }
-if [[ "${1:-}" == "--release" ]]; then
-    [[ $# -ge 2 && $# -le 3 ]] || usage
-else
-    [[ $# -ge 1 && $# -le 2 ]] || usage
+COMMON_GIT_DIR="$(git -C "${ROOT}" rev-parse --path-format=absolute --git-common-dir)"
+CLAIM_ROOT="${MALRYNTH_CLAIM_DIR:-${COMMON_GIT_DIR}/malrynth-task-claims}"
+
+usage() {
+    printf 'usage: %s <task-id> [owner] | %s --release|--recover <task-id> [owner]\n' "$0" "$0" >&2
+    exit 2
+}
+
+operation="claim"
+if [[ "${1:-}" == "--release" || "${1:-}" == "--recover" ]]; then
+    operation="${1#--}"
+    shift
 fi
-release=0
-if [[ "$1" == "--release" ]]; then release=1; shift; [[ $# -ge 1 && $# -le 2 ]] || usage; fi
+[[ $# -ge 1 && $# -le 3 ]] || usage
+
 task="$1"
-[[ "$task" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid task id: ${task}" >&2; exit 2; }
-claim="${CLAIM_ROOT}/${task}"
-owner="${2:-${USER:-unknown}@$(hostname)}"
-if (( release )); then
-    [[ -d "$claim" ]] || { echo "no claim exists: ${task}" >&2; exit 1; }
-    [[ -f "${claim}/owner" && "$(cat "${claim}/owner")" == "$owner" ]] || {
-        echo "claim owner mismatch: ${task}" >&2; exit 1; }
-    rm -f "${claim}/owner" "${claim}/branch" "${claim}/claimed-at"
-    rmdir "$claim"
-    echo "released ${task}"
-    exit 0
+shift
+owner="${MALRYNTH_SESSION_OWNER:-}"
+if [[ "${1:-}" == "--owner" ]]; then
+    [[ $# -eq 2 ]] || usage
+    owner="$2"
+elif [[ $# -eq 1 ]]; then
+    owner="$1"
+elif [[ $# -ne 0 ]]; then
+    usage
 fi
+
+if [[ ! "$task" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$task" == "." || "$task" == ".." ]]; then
+    echo "invalid task id: ${task}" >&2
+    exit 2
+fi
+
+new_owner() {
+    if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        cat /proc/sys/kernel/random/uuid
+    else
+        printf '%s-%s-%s\n' "$(date -u +%s)" "$$" "${RANDOM}"
+    fi
+}
+
+if [[ -z "$owner" && "$operation" == "claim" ]]; then
+    owner="$(new_owner)"
+    printf 'session_owner=%s\n' "$owner" >&2
+fi
+if [[ ! "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    echo 'a unique owner token is required. Set MALRYNTH_SESSION_OWNER or pass [owner].' >&2
+    exit 2
+fi
+
 mkdir -p "${CLAIM_ROOT}"
-if ! mkdir "$claim" 2>/dev/null; then
-    echo "task already claimed: ${task}" >&2
-    exit 1
-fi
-printf '%s\n' "$owner" > "${claim}/owner"
-git -C "${ROOT}" branch --show-current > "${claim}/branch"
-date -u +%Y-%m-%dT%H:%M:%SZ > "${claim}/claimed-at"
-echo "claimed ${task} as ${owner}"
+claim="${CLAIM_ROOT}/${task}"
+
+read_owner() {
+    sed -n 's/^owner=//p' "$1" | head -n 1
+}
+
+case "$operation" in
+    claim)
+        if [[ -e "$claim" ]]; then
+            echo "task already claimed: ${task}" >&2
+            exit 1
+        fi
+        umask 077
+        temporary="$(mktemp "${CLAIM_ROOT}/.${task}.${owner}.tmp.XXXXXX")"
+        trap 'rm -f "$temporary"' EXIT
+        {
+            printf 'state=active\n'
+            printf 'task=%s\n' "$task"
+            printf 'owner=%s\n' "$owner"
+            printf 'branch=%s\n' "$(git -C "${ROOT}" branch --show-current)"
+            printf 'worktree=%s\n' "$ROOT"
+            printf 'claimed_at=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        } > "$temporary"
+        if ! ln "$temporary" "$claim" 2>/dev/null; then
+            echo "task already claimed: ${task}" >&2
+            exit 1
+        fi
+        rm -f "$temporary"
+        trap - EXIT
+        echo "claimed ${task} as ${owner}"
+        ;;
+    release)
+        [[ -f "$claim" ]] || { echo "no complete claim exists: ${task}" >&2; exit 1; }
+        [[ "$(read_owner "$claim")" == "$owner" ]] || {
+            echo "claim owner mismatch: ${task}" >&2
+            exit 1
+        }
+        rm -f "$claim"
+        echo "released ${task}"
+        ;;
+    recover)
+        if [[ -f "$claim" ]]; then
+            echo "complete claim is not recoverable: ${task}; use --release with its owner" >&2
+            exit 1
+        fi
+        if [[ -d "$claim" ]]; then
+            if [[ -f "${claim}/owner" && "$(cat "${claim}/owner")" == "$owner" ]]; then
+                find "$claim" -type f -delete
+                rmdir "$claim"
+                echo "recovered incomplete claim ${task}"
+                exit 0
+            fi
+            echo "incomplete claim owner mismatch: ${task}" >&2
+            exit 1
+        fi
+        shopt -s nullglob
+        temporary_claims=("${CLAIM_ROOT}/.${task}.${owner}.tmp."*)
+        if (( ${#temporary_claims[@]} == 0 )); then
+            echo "no interrupted claim found: ${task}" >&2
+            exit 1
+        fi
+        rm -f "${temporary_claims[@]}"
+        echo "recovered interrupted claim ${task}"
+        ;;
+esac

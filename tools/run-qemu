@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Boots the Malrynth M0 image under QEMU and asserts the exact success marker.
+# Boots the current Malrynth image under QEMU and asserts the M0 and M1A success markers.
 #
 # This is the boot smoke test. Its contract:
 #
 #   * QEMU is started headless with serial captured to a file.
-#   * The log is polled for the success marker, the failure marker, or a timeout.
+#   * The log is polled for the failure marker, both success markers, or a timeout.
 #   * QEMU is terminated deterministically in every path, including on interrupt.
-#   * Exit status is 0 ONLY if the success marker appeared AND the failure marker did not.
+#   * Exit status is 0 ONLY if both success markers appeared AND the failure marker did not.
 #
 # It must never pass merely because QEMU exited: a firmware that drops to the UEFI shell
 # also "exits cleanly", and so does a triple fault with -no-reboot.
@@ -100,7 +100,8 @@ while (( SECONDS < deadline )); do
     if grep -qF "${BOOT_FAIL_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
         result="fail-marker"; break
     fi
-    if grep -qF "${BOOT_OK_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
+    if grep -qF "${BOOT_OK_MARKER}" "${SERIAL_LOG}" 2>/dev/null \
+        && grep -qF "${M1A_OK_MARKER}" "${SERIAL_LOG}" 2>/dev/null; then
         result="ok"; break
     fi
     if ! kill -0 "${QEMU_PID}" 2>/dev/null; then
@@ -123,7 +124,7 @@ fi
 
 case "${result}" in
     ok)
-        ok "boot succeeded: observed ${BOOT_OK_MARKER}"
+        ok "boot succeeded: observed ${BOOT_OK_MARKER} and ${M1A_OK_MARKER}"
         exit 0 ;;
     fail-marker)
         fail "kernel reported failure: observed ${BOOT_FAIL_MARKER}"
@@ -132,6 +133,6 @@ case "${result}" in
         fail "QEMU exited without emitting any marker (see ${BUILD_DIR}/qemu.stderr)"
         exit 1 ;;
     timeout)
-        fail "timed out after ${TIMEOUT}s without observing ${BOOT_OK_MARKER}"
+        fail "timed out after ${TIMEOUT}s without observing ${BOOT_OK_MARKER} and ${M1A_OK_MARKER}"
         exit 1 ;;
 esac

@@ -17,7 +17,11 @@ case "$name" in
     discover) "$ROOT/tools/status"; find "$ROOT/docs/roadmap" "$ROOT/docs/adr" -maxdepth 1 -type f | sort ;;
     skill-audit) exec "$ROOT/tools/check-adoption" --manifest-only ;;
     polish-audit) cargo fmt --all -- --check; git -C "$ROOT" diff --check ;;
-    security-audit) "$ROOT/tools/scan-secrets"; git -C "$ROOT" diff --check ;;
+    security-audit)
+        "$ROOT/tools/scan-secrets" --worktree
+        "$ROOT/tools/scan-secrets" --staged
+        git -C "$ROOT" diff --check
+        git -C "$ROOT" diff --cached --check ;;
     session-audit|research|benchmark|agent-retrospective|close-milestone|learn|teach|upgrade)
         echo "${name}: guidance-only in this checkout"
         echo "See docs/operations/ENGINEERING-WORKFLOWS.md and docs/operations/ENGINEERING-ADOPTION.md" ;;

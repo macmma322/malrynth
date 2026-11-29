@@ -1,5 +1,7 @@
 # Engineering workflow mapping
 
+**Status:** LOCKED for project coordination.
+
 The shared names below are portable workflow labels. They are not advertised as provider
 slash commands. Invoke them through `./tools/workflow <name>` where a project command exists.
 
@@ -18,7 +20,7 @@ slash commands. Invoke them through `./tools/workflow <name>` where a project co
 | research | `./tools/workflow research` | guidance-only, use primary-source research docs |
 | benchmark | `./tools/workflow benchmark` | guidance-only until a measured workload exists |
 | polish-audit | `./tools/workflow polish-audit` | implemented, formatting and diff checks |
-| security-audit | `./tools/workflow security-audit` | implemented, local secret and diff checks |
+| security-audit | `./tools/workflow security-audit` | implemented, staged, unstaged, and untracked secret and diff checks |
 | agent-retrospective | `./tools/workflow agent-retrospective` | guidance-only |
 | close-milestone | `./tools/workflow close-milestone` | guidance-only, maintainer decision required |
 | learn / teach | `./tools/workflow learn` / `teach` | guidance-only, opt-in |

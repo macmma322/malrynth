@@ -28,13 +28,31 @@ if command -v python3 >/dev/null 2>&1; then
     check python3 - "$ROOT/manifests/capabilities.toml" <<'PY'
 import sys
 import tomllib
+import re
 from pathlib import Path
 
 data = tomllib.loads(Path(sys.argv[1]).read_text())
-assert data["schema_version"] == 1
-entries = data["capability"]
-assert entries and all(item["status"] in {"active", "guidance-only", "rejected"} for item in entries)
-assert {item["name"] for item in entries} >= {"malrynth-local-tools", "vercel-skills", "skillfish"}
+def require(condition, message):
+    if not condition:
+        raise SystemExit(message)
+
+require(data.get("schema_version") == 1, "capability schema_version must be 1")
+entries = data.get("capability")
+require(isinstance(entries, list) and entries, "capability entries are required")
+required = {"name", "source", "revision", "license", "providers", "status",
+            "verification", "network", "cost", "rollback"}
+allowed = {"active", "guidance-only", "rejected"}
+for entry in entries:
+    missing = required.difference(entry)
+    require(not missing, f"capability {entry.get('name', '<unnamed>')} missing {sorted(missing)}")
+    require(entry["status"] in allowed, f"invalid status for {entry['name']}")
+    require(isinstance(entry["providers"], list) and entry["providers"],
+            f"providers required for {entry['name']}")
+    if entry["status"] == "active":
+        require(re.fullmatch(r"[0-9a-f]{40}", entry["revision"]) is not None,
+                f"active capability {entry['name']} needs a full revision SHA")
+require({item["name"] for item in entries} >= {"malrynth-local-tools", "vercel-skills", "skillfish"},
+        "required capability entries are missing")
 PY
 else
     echo "  FAIL python3 is required to validate the capability manifest" >&2
@@ -44,14 +62,31 @@ if (( MANIFEST_ONLY == 0 )); then
     sandbox="$(mktemp -d)"
     cleanup() { rm -rf "$sandbox"; }
     trap cleanup EXIT
-    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke check-adoption
+    owner="check-adoption-${BASHPID}-${RANDOM}"
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke "$owner"
     if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke duplicate 2>/dev/null; then
         echo '  FAIL duplicate task claim was accepted' >&2
         failures=$((failures + 1))
     else
         echo '  ok   duplicate task claim was rejected'
     fi
-    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke check-adoption
+    if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke wrong-owner 2>/dev/null; then
+        echo '  FAIL claim release accepted the wrong owner' >&2
+        failures=$((failures + 1))
+    else
+        echo '  ok   wrong-owner claim release was rejected'
+    fi
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke "$owner"
+    printf 'interrupted=true\n' > "$sandbox/.recovery-smoke.recover-owner.tmp.interrupted"
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --recover recovery-smoke recover-owner
+    for invalid in . .. ../escape foo/bar -; do
+        if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" "$invalid" invalid-owner 2>/dev/null; then
+            echo "  FAIL invalid task id accepted: ${invalid}" >&2
+            failures=$((failures + 1))
+        else
+            echo "  ok   invalid task id rejected: ${invalid}"
+        fi
+    done
 fi
 if (( failures == 0 )); then
     echo 'adoption checks passed'
