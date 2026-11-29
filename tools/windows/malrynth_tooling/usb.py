@@ -15,6 +15,14 @@ class UsbPlan:
     destructive: bool = False
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as image:
+        for chunk in iter(lambda: image.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def plan_usb_image(image: Path, target: str, size_mib: int) -> UsbPlan:
     """Build a plan that can target only the mock backend."""
     if not target.startswith("mock://"):
@@ -31,7 +39,7 @@ def create_mock_image(plan: UsbPlan) -> Path:
         raise FileExistsError(f"refusing to overwrite existing image: {plan.image}")
     with plan.image.open("xb") as image:
         image.truncate(plan.size_bytes)
-    digest = hashlib.sha256(plan.image.read_bytes()).hexdigest()
+    digest = _sha256_file(plan.image)
     sidecar = plan.image.with_suffix(plan.image.suffix + ".mock-target")
     sidecar.write_text(f"target={plan.target}\nsha256={digest}\n", encoding="utf-8")
     return sidecar
