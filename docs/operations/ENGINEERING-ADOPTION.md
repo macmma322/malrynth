@@ -92,9 +92,18 @@ all Clippy targets, five ABI tests, the release build, three consecutive QEMU bo
 panic path with six frames and symbol resolution, and reproducibility across build paths.
 Final `./tools/scan-secrets` passed with no findings.
 
+## Independent review
+
+A separate read-only reviewer found a portability blocker because the new tools were initially
+committed without executable Git modes. It also found stale PR wording, a non-exact active
+capability revision, and an incomplete usage hint. These were fixed in commits `22dc18c` and
+`9f32673`. The reviewer found no secret, privacy, architecture-scope, or shell-race issue.
+Fresh `git archive HEAD` extraction reports mode `775` for all three tools and passes
+`./tools/check-adoption --manifest-only`.
+
 ## Remaining work and blockers
 
-- Complete an independent human or second-agent review of the adoption diff before merge.
+- Maintainer review and merge authorization remain pending on PR #2.
 - Windows-native validation remains a separate handoff because this laptop cannot provide the
   unavailable workstation. No Windows workflow was replaced.
 - Physical hardware, firmware, USB, installer, secure boot, signing, updates, and user-mode
