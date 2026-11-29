@@ -20,8 +20,9 @@ milestone is implemented merely because it is documented.
 - Adoption branch: `feature/engineering-framework-adoption`.
 - Integration branch: `main`, currently at local `7a421b4`.
 - Worktrees discovered: `/media/Data/Malrynth` and `/media/Data/Malrynth-Codex-R0`.
-- Open pull requests: none for the current branch, and no review requests were reported by
-  `gh pr status`.
+- Pull request: [#2](https://github.com/macmma322/malrynth/pull/2), open against `main`.
+- At the initial inspection there was no pull request for the branch, and no review requests
+  were reported by `gh pr status`.
 - Implemented milestone: M0 boot and diagnostics. The source and roadmap confirm that memory
   management, user mode, capabilities, IPC, drivers, filesystems, networking, graphics, and
   applications remain unimplemented.
@@ -54,7 +55,8 @@ milestone is implemented merely because it is documented.
 - `tools/workflow` maps lifecycle names to existing read-only project checks and labels
   unsupported provider/session operations as guidance-only.
 - `tools/check-adoption` validates adapters, policy references, the capability manifest, the
-  framework revisions, and duplicate-claim rejection. `tools/test` runs it as an adoption gate.
+  recorded framework revision strings, and duplicate-claim rejection. `tools/test` runs it as
+  an adoption gate.
 
 ## Provider and capability evidence
 

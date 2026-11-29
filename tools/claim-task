@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 CLAIM_ROOT="${MALRYNTH_CLAIM_DIR:-$(git -C "${ROOT}" rev-parse --git-path malrynth-task-claims)}"
-usage() { printf 'usage: %s <task-id> [owner] | %s --release <task-id>\n' "$0" "$0" >&2; exit 2; }
+usage() { printf 'usage: %s <task-id> [owner] | %s --release <task-id> [owner]\n' "$0" "$0" >&2; exit 2; }
 if [[ "${1:-}" == "--release" ]]; then
     [[ $# -ge 2 && $# -le 3 ]] || usage
 else
