@@ -113,6 +113,10 @@ capability revision, and an incomplete usage hint. These were fixed in commits `
 Fresh `git archive HEAD` extraction reports mode `775` for all three tools and passes
 `./tools/check-adoption --manifest-only`.
 
+The reconciled review additionally found the new linked-worktree test script had lost its
+executable Git mode and that the polish workflow missed staged whitespace. Both were fixed in
+`a82f5f6`. The review found no further claim, recovery, capability, secret-audit, or M1A issue.
+
 ## Remaining work and blockers
 
 - Maintainer review and merge authorization remain pending on PR #2.
