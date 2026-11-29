@@ -16,7 +16,7 @@ from .pe_diff import diff_pe
 from .pe_inspect import format_pe_report, inspect_pe
 from .panic import check_panic_path
 from .runner import run_qemu_boot
-from .usb import create_mock_image, plan_usb_image
+from .usb import create_mock_image, plan_usb_image, verify_mock_image
 from .util import format_fail, format_info, format_ok, format_warn
 from .verify import validate_kernel_elf, validate_loader_pe
 
@@ -100,16 +100,27 @@ def cmd_hardware_inspect(args: argparse.Namespace) -> int:
         print(f"machine: {inventory['machine']}")
         print(f"cpu_count: {inventory['cpu_count']}")
         print(f"memory_bytes: {inventory['memory_bytes']}")
+        print(f"firmware: {inventory['firmware']}")
+        print(f"memory_sufficient_m1a: {result['compatibility']['memory_sufficient_m1a']}")
         print(f"compatibility: {result['compatibility']['status']}")
     return 0
 
 
 def cmd_usb_create(args: argparse.Namespace) -> int:
     try:
-        plan = plan_usb_image(Path(args.image), args.mock_target, args.size_mib)
+        cfg = MalrynthConfig()
+        esp_dir: Path | None = None
+        if args.esp_dir:
+            esp_dir = Path(args.esp_dir)
+        elif args.stage_esp:
+            esp_dir = cfg.esp_dir
+        plan = plan_usb_image(Path(args.image), args.mock_target, args.size_mib, esp_dir=esp_dir)
         print(f"image: {plan.image}")
         print(f"target: {plan.target}")
         print(f"size_bytes: {plan.size_bytes}")
+        print(f"layout: {'gpt-fat32-esp' if plan.esp_dir else 'raw-mock'}")
+        if plan.esp_dir:
+            print(f"esp_dir: {plan.esp_dir}")
         print("destructive: false")
         if args.dry_run:
             print("mode: dry-run")
@@ -118,8 +129,22 @@ def cmd_usb_create(args: argparse.Namespace) -> int:
         print(f"created: {plan.image}")
         print(f"mock_target_record: {sidecar}")
         return 0
-    except (FileExistsError, OSError, ValueError) as error:
+    except (Exception) as error:
         print(format_fail(f"USB image operation refused: {error}"), file=sys.stderr)
+        return 1
+
+
+def cmd_usb_verify(args: argparse.Namespace) -> int:
+    try:
+        report = verify_mock_image(Path(args.image))
+        print(f"verified: {report['image']}")
+        print(f"target: {report['target']}")
+        print(f"layout: {report['layout']}")
+        print(f"size_bytes: {report['size_bytes']}")
+        print(f"sha256: {report['sha256']}")
+        return 0
+    except Exception as error:
+        print(format_fail(f"USB image verification failed: {error}"), file=sys.stderr)
         return 1
 
 
@@ -256,10 +281,16 @@ def main(argv: list[str] | None = None) -> int:
 
     p_usb = subparsers.add_parser("usb-create", help="Create a disposable mock USB image")
     p_usb.add_argument("--image", required=True, help="New disposable image path")
-    p_usb.add_argument("--size-mib", type=int, default=512, help="Image size in MiB")
+    p_usb.add_argument("--size-mib", type=int, default=64, help="Image size in MiB (default 64)")
     p_usb.add_argument("--mock-target", required=True, help="Required mock:// target identifier")
+    p_usb.add_argument("--stage-esp", action="store_true", help="Format GPT/FAT32 ESP and stage built esp/ artifacts")
+    p_usb.add_argument("--esp-dir", default=None, help="Explicit ESP directory to stage into a GPT/FAT32 image")
     p_usb.add_argument("--dry-run", action="store_true", help="Plan only, create no files")
     p_usb.set_defaults(func=cmd_usb_create)
+
+    p_usb_verify = subparsers.add_parser("usb-verify", help="Verify a disposable mock USB image and sidecar")
+    p_usb_verify.add_argument("--image", required=True, help="Disposable mock image path")
+    p_usb_verify.set_defaults(func=cmd_usb_verify)
 
     # pe-inspect
     p_pe_inspect = subparsers.add_parser("pe-inspect", help="Inspect structural PE/COFF header of a binary")
