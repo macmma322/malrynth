@@ -1,9 +1,10 @@
 # Malrynth Threat Model
 
 **Status:** DRAFT. Revised every milestone.
-**Scope of *current* validity:** M0 only. Most mitigations below are PLANNED and explicitly
-labelled as such. **Malrynth currently mitigates almost nothing, because almost nothing
-exists.** Saying so is the point of this document.
+**Scope of *current* validity:** M0 boot and M1A physical-memory ownership (with M1B virtual-memory
+mitigations specified in ADR-0007 and `docs/architecture/MEMORY-MODEL.md`). Most mitigations
+below remain PLANNED and explicitly labelled as such. **Malrynth currently mitigates only boot
+handoff validation, physical ownership reservation, and kernel memory-layout invariants under M1.**
 
 ## Assets
 
@@ -61,8 +62,11 @@ IOMMU configuration.
 Memory corruption or logic error yielding ring-0 execution. *Mitigations:* safe Rust by
 default; `unsafe` confined to audited modules with mandatory `SAFETY:` justification
 (`UNSAFE-RUST-POLICY.md`); a small kernel; `overflow-checks = true` even in release, because
-a silent wrap in a kernel is a bug regardless of profile. **Rust does not eliminate this
-class — it narrows it.**
+a silent wrap in a kernel is a bug regardless of profile; M1A canonical physical ownership
+(reserved-wins, frame zero reserved); M1B strict W^X ELF segment mapping, `NX` on data/stack/
+heap/direct-map, `CR0.WP` write protection, unmapped stack/heap guard pages, and RAM-only
+direct-map exclusion of MMIO/reserved space (ADR-0006, ADR-0007). **Rust and page-table
+protections narrow this class — they do not eliminate logic bugs.**
 
 ### T8 — Filesystem corruption
 *Planned:* checksums, copy-on-write transactions, crash-consistency testing with fault

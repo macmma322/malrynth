@@ -47,15 +47,18 @@ build pass. If a lint is wrong, document why in the `SAFETY:` comment.
 **8. `unsafe` in a PR is a review trigger.** Once review exists, an `unsafe` diff is never
 approved on skim.
 
-## Current inventory (M0)
+## Current inventory (M0 / M1)
 
 | Location | Purpose | Justification |
 |---|---|---|
-| `kernel/src/arch/x86_64/mod.rs` | `in`/`out`/`cli`/`hlt` | No safe expression for CPU instructions |
-| `kernel/src/serial/mod.rs` | UART register access; `static mut` COM1 | Single-threaded early boot; must work before locks exist |
-| `kernel/src/main.rs` | `.bss` zeroing; `BootInfo` deref; region slice | Linker symbols and the loader contract |
-| `boot/uefi/src/main.rs` | Image placement, `ExitBootServices`, kernel entry | Firmware interaction and control transfer |
-| `kernel/src/debug/mod.rs` | Reading `rbp`; dereferencing frame pointers | No safe way to walk a stack; **every frame is validated before dereference** (alignment, direction, bounded gap) precisely because the input is a possibly-corrupt stack |
+| `core/kernel/src/arch/x86_64/mod.rs` | `in`/`out`/`cli`/`hlt`, `CR3`/MSRs (M1B) | No safe expression for CPU instructions or control registers |
+| `core/kernel/src/serial/mod.rs` | UART register access; `static mut` COM1 | Single-threaded early boot; must work before locks exist |
+| `core/kernel/src/memory_boot.rs` | Early `.bss` scratch slices, M1A metadata arena zeroing/slices | Single-threaded early boot before heap exists; bounds validated by `canonicalize` |
+| `core/kernel/src/framebuffer.rs` | Volatile MMIO pixel writes (`MmioPixelSink`) | MMIO device writes inside M1A-reserved framebuffer bounds |
+| `core/kernel/src/main.rs` | `.bss` zeroing; `BootInfo` deref; entry/trampoline handoff | Linker symbols and the loader contract |
+| `core/boot/uefi/src/main.rs` | Image placement, `ExitBootServices`, kernel entry | Firmware interaction and control transfer |
+| `core/kernel/src/debug/mod.rs` | Reading `rbp`; dereferencing frame pointers | No safe way to walk a stack; **every frame is validated before dereference** (alignment, direction, bounded gap) precisely because the input is a possibly-corrupt stack |
+| `core/kernel/src/memory/paging.rs` / `heap.rs` (M1B) | Page-table frame access, `CR3` activation, `GlobalAlloc` backing | Hardware page-table walking and Rust allocator interface |
 
 `boot/uefi/src/elf.rs` contains **no `unsafe`** — deliberately. It parses untrusted input,
 which is precisely where unsafe code is least acceptable, so every field is read by
