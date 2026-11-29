@@ -2,7 +2,7 @@
 # Stage-aware boot acceptance regression suite (POSIX).
 #
 # Exercises `classify_boot_serial` and `tools/run-qemu` against:
-#   - complete M1B marker sequence (`MALRYNTH_M1A_MEMORY_OK`, `MALRYNTH_M1B_VMEM_OK`, `MALRYNTH_M0_BOOT_OK`)
+#   - complete M1B and M1C marker sequences
 #   - missing M1B marker
 #   - missing earlier M1A or M0 milestone marker
 #   - failure marker after success markers
@@ -34,6 +34,18 @@ assert_eq \
     "$(classify_boot_serial M1B $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M0_BOOT_OK\n')" \
     "ok" \
     "complete M1B sequence"
+
+# 1b. Complete M1C marker sequence succeeds.
+assert_eq \
+    "$(classify_boot_serial M1C $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M0_BOOT_OK\n')" \
+    "ok" \
+    "complete M1C sequence"
+
+# 1c. A final M0 marker without M1C is rejected at the M1C stage.
+assert_eq \
+    "$(classify_boot_serial M1C $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M0_BOOT_OK\n')" \
+    "missing-stage-marker" \
+    "missing M1C marker"
 
 # 2. Missing M1B marker is rejected immediately once M0 completion marker arrives.
 assert_eq \

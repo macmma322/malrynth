@@ -21,6 +21,10 @@ bench = false
 # Makes the kernel panic deliberately after boot, so the panic path and backtrace can be
 # tested. NEVER enabled for a shipped kernel; used only by tools/test.
 panic-test = []
+# Injects a named hardware exception (`MALRYNTH_FAULT_CASE`) after M1C initialization so
+# live page-fault, protection-fault, CPU-exception, and IST1 double-fault handling can be
+# verified without emitting `MALRYNTH_M0_BOOT_OK`. NEVER enabled for a shipped kernel.
+fault-test = []
 
 [dependencies]
 malrynth-abi = { workspace = true }

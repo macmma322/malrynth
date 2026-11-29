@@ -46,6 +46,8 @@ step "lint (kernel)"    env RUSTFLAGS="${KERNEL_RUSTFLAGS}" \
 # is a cfg that silently rots.
 step "lint (kernel, panic-test)" env RUSTFLAGS="${KERNEL_RUSTFLAGS}" \
     cargo clippy -p malrynth-kernel --target "${TARGET_KERNEL}" --features panic-test -- -D warnings
+step "lint (kernel, fault-test)" env RUSTFLAGS="${KERNEL_RUSTFLAGS}" \
+    cargo clippy -p malrynth-kernel --target "${TARGET_KERNEL}" --features fault-test -- -D warnings
 step "unit tests (abi)" cargo test -p malrynth-abi
 step "unit tests (loader memory map)" cargo test -p malboot --lib
 step "unit tests (kernel memory)" cargo test -p malrynth-kernel --lib

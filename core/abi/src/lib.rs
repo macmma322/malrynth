@@ -26,11 +26,11 @@
 /// Magic value identifying a Malrynth boot handoff block: ASCII `"MALRYNTH"`, big-endian.
 pub const BOOT_MAGIC: u64 = 0x4D_41_4C_52_59_4E_54_48;
 
-/// Version of the handoff ABI. Bumped on **any** layout change until the ABI is LOCKED.
+/// Version of the handoff ABI. Bumped on **any** layout or wire-representation change until the ABI is LOCKED.
 ///
-/// Version 2 adds higher-half kernel placement (`kernel_virt_base`) and per-segment
-/// `PT_LOAD` permission metadata (`KernelSegment`) for M1B W^X enforcement.
-pub const BOOT_ABI_VERSION: u32 = 2;
+/// Version 3 stores semantic enum values as integer codes so malformed wire bytes cannot
+/// become invalid Rust enum values before validation.
+pub const BOOT_ABI_VERSION: u32 = 3;
 
 /// Physical base address at which `malboot` places the kernel's physical image span.
 pub const KERNEL_PHYS_BASE: u64 = 0x0000_0000_1000_0000;
@@ -108,6 +108,28 @@ pub enum MemoryKind {
     AcpiReclaimable = 5,
 }
 
+impl TryFrom<u32> for MemoryKind {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Usable),
+            1 => Ok(Self::Reserved),
+            2 => Ok(Self::KernelImage),
+            3 => Ok(Self::BootInfo),
+            4 => Ok(Self::UefiRuntime),
+            5 => Ok(Self::AcpiReclaimable),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<MemoryKind> for u32 {
+    fn from(value: MemoryKind) -> Self {
+        value as u32
+    }
+}
+
 /// A single contiguous physical memory region.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -117,7 +139,7 @@ pub struct MemoryRegion {
     /// Length in bytes, a multiple of 4096.
     pub len: u64,
     /// What this region is.
-    pub kind: MemoryKind,
+    pub kind: u32,
     /// Explicit padding so the struct is 24 bytes with no implicit tail padding.
     pub _reserved: u32,
 }
@@ -125,8 +147,8 @@ pub struct MemoryRegion {
 impl MemoryRegion {
     /// Physical address one past the end of this region.
     #[must_use]
-    pub const fn end_phys(&self) -> u64 {
-        self.start_phys + self.len
+    pub const fn end_phys(&self) -> Option<u64> {
+        self.start_phys.checked_add(self.len)
     }
 }
 
@@ -140,6 +162,25 @@ pub enum PixelFormat {
     Bgrx8888 = 1,
     /// 32-bit little-endian, byte order R, G, B, reserved.
     Rgbx8888 = 2,
+}
+
+impl TryFrom<u32> for PixelFormat {
+    type Error = ();
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::None),
+            1 => Ok(Self::Bgrx8888),
+            2 => Ok(Self::Rgbx8888),
+            _ => Err(()),
+        }
+    }
+}
+
+impl From<PixelFormat> for u32 {
+    fn from(value: PixelFormat) -> Self {
+        value as u32
+    }
 }
 
 /// A linear framebuffer discovered via the UEFI Graphics Output Protocol.
@@ -157,7 +198,7 @@ pub struct Framebuffer {
     /// Pixels per scanline, which may exceed `width` due to padding.
     pub stride_px: u32,
     /// Pixel encoding.
-    pub format: PixelFormat,
+    pub format: u32,
 }
 
 /// The boot information block handed from `malboot` to the Malrynth kernel.
@@ -262,14 +303,22 @@ mod tests {
     }
 
     #[test]
+    fn wire_enum_codes_reject_unknown_values() {
+        assert!(MemoryKind::try_from(u32::MAX).is_err());
+        assert!(PixelFormat::try_from(u32::MAX).is_err());
+        assert_eq!(u32::from(MemoryKind::Usable), 0);
+        assert_eq!(u32::from(PixelFormat::Bgrx8888), 1);
+    }
+
+    #[test]
     fn region_end_is_start_plus_len() {
         let r = MemoryRegion {
             start_phys: 0x1000,
             len: 0x2000,
-            kind: MemoryKind::Usable,
+            kind: MemoryKind::Usable.into(),
             _reserved: 0,
         };
-        assert_eq!(r.end_phys(), 0x3000);
+        assert_eq!(r.end_phys(), Some(0x3000));
     }
 
     fn zeroed_boot_info() -> BootInfo {
@@ -288,7 +337,7 @@ mod tests {
                 width: 0,
                 height: 0,
                 stride_px: 0,
-                format: PixelFormat::None,
+                format: PixelFormat::None.into(),
             },
             kernel_phys_base: KERNEL_PHYS_BASE,
             kernel_size: 0,

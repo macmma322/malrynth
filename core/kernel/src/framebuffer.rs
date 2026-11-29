@@ -207,8 +207,10 @@ pub struct PhysicalFramebuffer {
 impl PhysicalFramebuffer {
     /// Validates raw [`Framebuffer`] physical alignment, non-overflowing page span, and geometry.
     pub fn validate_raw(fb: &Framebuffer) -> Result<Self, FramebufferError> {
+        let format =
+            PixelFormat::try_from(fb.format).map_err(|_| FramebufferError::UnsupportedFormat)?;
         let geometry =
-            FramebufferGeometry::validate(fb.size, fb.width, fb.height, fb.stride_px, fb.format)?;
+            FramebufferGeometry::validate(fb.size, fb.width, fb.height, fb.stride_px, format)?;
         if fb.base_phys == 0 || !fb.base_phys.is_multiple_of(4) {
             return Err(FramebufferError::InvalidBaseAddress);
         }
@@ -1171,7 +1173,7 @@ mod tests {
             width: 64,
             height: 32,
             stride_px: 64,
-            format: PixelFormat::Bgrx8888,
+            format: PixelFormat::Bgrx8888.into(),
         };
         assert_eq!(
             PhysicalFramebuffer::validate_boot_info(&sample_boot_info(valid_fb, 0)),
@@ -1179,7 +1181,7 @@ mod tests {
         );
         assert_eq!(
             PhysicalFramebuffer::validate_raw(&Framebuffer {
-                format: PixelFormat::None,
+                format: PixelFormat::None.into(),
                 ..valid_fb
             }),
             Err(FramebufferError::UnsupportedFormat)
@@ -1224,7 +1226,7 @@ mod tests {
             width: 64,
             height: 32,
             stride_px: 64,
-            format: PixelFormat::Bgrx8888,
+            format: PixelFormat::Bgrx8888.into(),
         };
         let info = sample_boot_info(fb, 1);
         let canonical = [
@@ -1298,7 +1300,7 @@ mod tests {
         let mut buffer = [0u32; 640 * 400];
         let snapshot = DiagnosticSnapshot {
             version: "0.0.1-dev",
-            build_identity: "ABI-V2 RELEASE",
+            build_identity: "ABI-V3 RELEASE",
             stage: "M1B (HIGHER-HALF VMEM)",
             cpu_vendor: "GenuineIntel",
             cpu_brand: "Intel(R) Core(TM) i7-4790K",

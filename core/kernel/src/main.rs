@@ -1,4 +1,5 @@
-//! The Malrynth kernel — M1A physical ownership, M1B higher-half virtual memory, and GOP MMIO console.
+//! The Malrynth kernel — M1A physical ownership, M1B higher-half virtual memory, M1C CPU
+//! exception handling (`GDT` + `TSS/IST1` + `IDT`), and GOP MMIO console.
 //!
 //! # Scope of the current stage
 //!
@@ -7,7 +8,9 @@
 //! (`0xFFFF_FFFF_8000_0000`), constructs Malrynth-owned 4-level page tables with strict
 //! physical-frame W^X across all virtual aliases, guarded kernel stacks, a RAM-only physical
 //! direct map (ADR-0006), an explicitly mapped virtual MMIO GOP diagnostic console, and the
-//! initial kernel heap (`alloc`).
+//! initial kernel heap (`alloc`). M1C installs a Malrynth-owned GDT, 64-bit TSS with a
+//! dedicated guarded `IST1` double-fault stack, and 256-entry IDT with deterministic fault
+//! classification.
 
 #![no_std]
 #![no_main]
@@ -38,7 +41,8 @@ use malrynth_kernel::framebuffer::{
     render_fatal_banner, render_panic_banner,
 };
 use malrynth_kernel::memory::{
-    DIRECT_MAP_BASE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE, KernelHeap, PhysicalAddress,
+    DIRECT_MAP_BASE, DOUBLE_FAULT_STACK_BASE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE,
+    KernelHeap, PhysicalAddress,
 };
 
 #[global_allocator]
@@ -49,12 +53,12 @@ const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
 
 /// Build profile + Boot ABI identity displayed on serial and framebuffer diagnostics.
 const BUILD_IDENTITY: &str = if cfg!(debug_assertions) {
-    "ABI-V2 DEBUG"
+    "ABI-V3 DEBUG"
 } else {
-    "ABI-V2 RELEASE"
+    "ABI-V3 RELEASE"
 };
 
-#[cfg(not(feature = "panic-test"))]
+#[cfg(not(any(feature = "panic-test", feature = "fault-test")))]
 const BOOT_OK_MARKER: &str = "MALRYNTH_M0_BOOT_OK";
 
 const BOOT_FAIL_MARKER: &str = "MALRYNTH_M0_BOOT_FAIL";
@@ -124,7 +128,6 @@ pub(crate) fn claim_fatal_framebuffer() -> Option<MappedFramebuffer> {
 }
 
 /// Renders a fatal error banner if the post-`CR3` MMIO framebuffer is active and unclaimed.
-#[allow(dead_code)]
 pub(crate) fn try_render_fatal_banner(info: FatalBannerInfo<'_>) {
     if let Some(mapped) = claim_fatal_framebuffer() {
         // SAFETY: `mapped` was published after `CR3` switched to `pml4_phys` and `FB_FATAL_CLAIMED`
@@ -200,19 +203,28 @@ pub unsafe extern "sysv64" fn kernel_main(boot_info_phys: u64) -> ! {
         halt_forever();
     }
 
-    // SAFETY: `.text.boot` identity-maps `0..4 GiB` during bootstrap, `boot_info_phys..+640`
-    // was verified strictly below `BOOTSTRAP_IDENTITY_LIMIT`, and `malboot` allocated `BootInfo`
-    // in `LOADER_DATA` surviving `ExitBootServices`.
-    let info = unsafe { &*(boot_info_phys as *const BootInfo) };
-
-    if !info.is_valid() {
+    // Read only the integer header fields before constructing a reference to the full wire
+    // structure. The wire representation contains integer codes rather than Rust enums, so
+    // malformed bytes cannot become invalid typed values during this validation step.
+    let magic = unsafe { core::ptr::read_unaligned(boot_info_phys as *const u64) };
+    let abi_version = unsafe { core::ptr::read_unaligned((boot_info_phys + 8) as *const u32) };
+    let struct_size = unsafe { core::ptr::read_unaligned((boot_info_phys + 12) as *const u32) };
+    if magic != malrynth_abi::BOOT_MAGIC
+        || abi_version != malrynth_abi::BOOT_ABI_VERSION
+        || struct_size as usize != size_of::<BootInfo>()
+    {
         println!(
             "FATAL: boot info rejected (magic={:#018x} version={} size={})",
-            info.magic, info.abi_version, info.struct_size
+            magic, abi_version, struct_size
         );
         println!("{BOOT_FAIL_MARKER}");
         halt_forever();
     }
+
+    // SAFETY: `.text.boot` identity-maps `0..4 GiB` during bootstrap, the validated header
+    // range is strictly below `BOOTSTRAP_IDENTITY_LIMIT`, and `malboot` allocated the block in
+    // `LOADER_DATA` surviving `ExitBootServices`.
+    let info = unsafe { &*(boot_info_phys as *const BootInfo) };
 
     if info.kernel_phys_base != KERNEL_PHYS_BASE || info.kernel_virt_base != KERNEL_VIRT_BASE {
         println!(
@@ -261,6 +273,19 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     // SAFETY: `ctx_ptr` points to the statically allocated `POST_VMEM_CTX` initialized above,
     // and only this single-core function accesses it.
     let ctx = unsafe { &mut *(ctx_ptr as *mut memory_boot::PreparedVirtualMemory) };
+    // Install the owned descriptors before heap, allocator, or diagnostic work can fault after
+    // the CR3 switch. The tables and guarded IST1 stack were mapped by M1B preparation.
+    println!("M1C: installing descriptor tables");
+    let exc_tables = match unsafe {
+        arch::x86_64::exceptions::initialize_and_verify(ctx.stack_top, ctx.ist1_stack_top)
+    } {
+        Ok(tables) => tables,
+        Err(error) => {
+            println!("FATAL: M1C exception initialization failed: {error}");
+            println!("{BOOT_FAIL_MARKER}");
+            halt_forever();
+        }
+    };
     // SAFETY: `BOOT_CPU_INFO` was initialized once in `kernel_main` before switching `CR3`.
     let cpu_ptr = &raw const BOOT_CPU_INFO;
     let cpu = unsafe { (*cpu_ptr).assume_init_ref() };
@@ -405,11 +430,26 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         ctx.heap_size / 1024
     );
     println!(
-        "  frames after M1B tables: free={} (allocated={} for tables/stack/heap)",
+        "  frames after M1B+IST1 tables: free={} (allocated={} for tables/stacks/heap)",
         ctx.m1b_accounting.free,
         ctx.m1a_accounting.free - ctx.m1b_accounting.free
     );
     println!("MALRYNTH_M1B_VMEM_OK");
+
+    // SAFETY: `CR3` has activated `ctx.pml4_phys` with `ctx.stack_top` (`64 KiB` guarded stack)
+    // and `ctx.ist1_stack_top` (`16 KiB` guarded double-fault stack) mapped `RW-` + `NX`, on the
+    // single bootstrap CPU with interrupts disabled.
+    println!("M1C exception handling:");
+    println!(
+        "  gdt={:#018x} tss={:#018x} idt={:#018x} (256 gates)",
+        exc_tables.gdt_base, exc_tables.tss_base, exc_tables.idt_base
+    );
+    println!(
+        "  ist1 double-fault stack: {:#018x}..{:#018x} (guarded)",
+        DOUBLE_FAULT_STACK_BASE, exc_tables.ist1_stack_top
+    );
+    println!("  self-test: #BP (int3 -> iretq) 15-GPR + RIP + RSP preservation verified");
+    println!("MALRYNTH_M1C_EXCEPTIONS_OK");
 
     report_framebuffer(info);
     match ctx.framebuffer {
@@ -418,7 +458,7 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
             let snapshot = DiagnosticSnapshot {
                 version: VERSION,
                 build_identity: BUILD_IDENTITY,
-                stage: "M1B (HIGHER-HALF VMEM + MMIO)",
+                stage: "M1C (VMEM + MMIO + EXCEPTIONS)",
                 cpu_vendor: cpu.vendor_str(),
                 cpu_brand: cpu.brand_str(),
                 max_phys_bits: cpu.max_phys_bits,
@@ -434,11 +474,13 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
                 heap_used_bytes: heap_after.used_bytes,
                 fb_phys_base: mapped.base_phys(),
                 fb_virt_base: mapped.virt_base(),
-                exception_status: "PENDING (M1C NEXT)",
+                exception_status: "ACTIVE (GDT + TSS/IST1 + IDT 256, #BP OK)",
                 final_result: if cfg!(feature = "panic-test") {
                     "PANIC-TEST INJECTION NEXT"
+                } else if cfg!(feature = "fault-test") {
+                    "FAULT-TEST INJECTION NEXT"
                 } else {
-                    "MALRYNTH_M0_BOOT_OK (M0 + M1A + M1B)"
+                    "MALRYNTH_M0_BOOT_OK (M0 + M1A + M1B + M1C)"
                 },
             };
             // SAFETY: `CR3` has switched to `ctx.pml4_phys`, where `mapped` was mapped `RW-` MMIO
@@ -470,7 +512,14 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         provoke_panic();
     }
 
-    #[cfg(not(feature = "panic-test"))]
+    #[cfg(all(not(feature = "panic-test"), feature = "fault-test"))]
+    {
+        println!();
+        let fault_case = option_env!("MALRYNTH_FAULT_CASE").unwrap_or("unmapped");
+        arch::x86_64::exceptions::trigger_fault_case(fault_case, info);
+    }
+
+    #[cfg(not(any(feature = "panic-test", feature = "fault-test")))]
     {
         println!();
         println!("{BOOT_OK_MARKER}");
@@ -486,10 +535,17 @@ fn report_framebuffer(info: &BootInfo) {
     }
 
     let fb = &info.framebuffer;
-    let format = match fb.format {
-        PixelFormat::Bgrx8888 => "BGRX8888",
-        PixelFormat::Rgbx8888 => "RGBX8888",
-        PixelFormat::None => "none",
+    let format = match PixelFormat::try_from(fb.format) {
+        Ok(PixelFormat::Bgrx8888) => "BGRX8888",
+        Ok(PixelFormat::Rgbx8888) => "RGBX8888",
+        Ok(PixelFormat::None) => "none",
+        Err(()) => {
+            println!(
+                "framebuffer rejected (invalid pixel format code {})",
+                fb.format
+            );
+            return;
+        }
     };
     println!(
         "framebuffer discovered ({}x{}, stride {} px, {}, {:#018x})",

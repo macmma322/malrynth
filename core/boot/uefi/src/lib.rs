@@ -1,5 +1,8 @@
 #![no_std]
 
+/// Pure ELF64 parsing and load-plan validation, host-testable without UEFI.
+pub mod elf;
+
 use malrynth_abi::{MemoryKind, MemoryRegion};
 
 pub const PAGE_SIZE: u64 = 4096;
@@ -92,7 +95,7 @@ pub fn normalise_memory_regions(
         out[count] = MemoryRegion {
             start_phys: descriptor.start_phys,
             len,
-            kind,
+            kind: kind.into(),
             _reserved: 0,
         };
         count += 1;
@@ -107,7 +110,7 @@ mod tests {
     const EMPTY: MemoryRegion = MemoryRegion {
         start_phys: 0,
         len: 0,
-        kind: MemoryKind::Reserved,
+        kind: MemoryKind::Reserved as u32,
         _reserved: 0,
     };
 

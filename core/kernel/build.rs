@@ -10,4 +10,5 @@ fn main() {
     println!("cargo::rustc-link-arg-bin=malrynth-kernel=--gc-sections");
     println!("cargo::rustc-link-arg-bin=malrynth-kernel=--no-pie");
     println!("cargo::rerun-if-changed=kernel.ld");
+    println!("cargo::rerun-if-env-changed=MALRYNTH_FAULT_CASE");
 }

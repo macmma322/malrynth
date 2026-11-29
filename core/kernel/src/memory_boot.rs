@@ -8,12 +8,13 @@ use malrynth_abi::{
 };
 use malrynth_kernel::framebuffer::{FramebufferError, MappedFramebuffer, ReservedFramebuffer};
 use malrynth_kernel::memory::{
-    Accounting, AddressSpace, BitmapAllocator, CanonicalRegion, DirectMapTable, FrameRange,
-    FrameSource, KERNEL_HEAP_BASE, KERNEL_HEAP_INITIAL_SIZE, KERNEL_STACK_GUARD_SIZE,
-    KERNEL_STACK_SIZE, KERNEL_STACK_WINDOW_BASE, MapError, MappingPermissions, OwnershipKind,
-    PAGE_SIZE, PageTable, PageTableMemory, PagingError, PhysicalAddress, PhysicalAliasRun,
-    PhysicalFrame, RawRegion, ValidatedSegment, VirtualAddress, canonicalize,
-    metadata_frames_required, select_metadata_range_below, validate_kernel_segments,
+    Accounting, AddressSpace, BitmapAllocator, CanonicalRegion, DOUBLE_FAULT_STACK_BASE,
+    DOUBLE_FAULT_STACK_SIZE, DirectMapTable, FrameRange, FrameSource, KERNEL_HEAP_BASE,
+    KERNEL_HEAP_INITIAL_SIZE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_SIZE, KERNEL_STACK_WINDOW_BASE,
+    MapError, MappingPermissions, OwnershipKind, PAGE_SIZE, PageTable, PageTableMemory,
+    PagingError, PhysicalAddress, PhysicalAliasRun, PhysicalFrame, RawRegion, ValidatedSegment,
+    VirtualAddress, canonicalize, metadata_frames_required, select_metadata_range_below,
+    validate_kernel_segments,
 };
 
 const MAX_FIRMWARE_REGIONS: usize = 256;
@@ -49,6 +50,7 @@ static mut DIRECT_MAP: DirectMapTable = DirectMapTable::new();
 pub(crate) enum BootMemoryError {
     BadRegionCount,
     BadRegionPointer,
+    BadRegionKind,
     RegionBytesOverflow,
     BootstrapIdentityExceeded,
     BootInfoOwnershipConflict,
@@ -122,10 +124,11 @@ unsafe impl PageTableMemory for IdentityTableMemory {
     }
 }
 
-/// Result of M1A + M1B setup ready to activate `CR3` and guarded stack.
+/// Result of M1A + M1B + M1C setup ready to activate `CR3` and guarded stacks.
 pub(crate) struct PreparedVirtualMemory {
     pub(crate) pml4_phys: PhysicalAddress,
     pub(crate) stack_top: u64,
+    pub(crate) ist1_stack_top: u64,
     pub(crate) heap_base: u64,
     pub(crate) heap_size: u64,
     pub(crate) boot_info_phys: u64,
@@ -189,10 +192,11 @@ pub(crate) fn initialize(
     };
     let mut raw_count = 0usize;
     for region in firmware {
+        let kind = MemoryKind::try_from(region.kind).map_err(|_| BootMemoryError::BadRegionKind)?;
         raw[raw_count] = RawRegion {
             start: region.start_phys,
             len: region.len,
-            kind: match region.kind {
+            kind: match kind {
                 MemoryKind::Usable => OwnershipKind::Usable,
                 MemoryKind::Reserved => OwnershipKind::Reserved,
                 MemoryKind::KernelImage => OwnershipKind::KernelImage,
@@ -437,6 +441,30 @@ pub(crate) fn initialize(
     }
     let stack_top = stack_base + KERNEL_STACK_SIZE;
 
+    // 3b. Map dedicated M1C guarded double-fault stack (`IST1`, 16 KiB, flanked by unmapped guard pages).
+    let ist1_pages = DOUBLE_FAULT_STACK_SIZE / PAGE_SIZE;
+    for page_idx in 0..ist1_pages {
+        let frame = allocator
+            .allocate_below(BOOTSTRAP_LIMIT_FRAME)
+            .ok_or(BootMemoryError::OutOfFramesForStackOrHeap)?;
+        let phys = frame
+            .start_address()
+            .ok_or(PagingError::InvalidPhysicalAddress)?;
+        let virt = VirtualAddress::new(DOUBLE_FAULT_STACK_BASE + page_idx * PAGE_SIZE)
+            .ok_or(PagingError::InvalidVirtualAddress)?;
+        let mut frame_src = BootstrapFrameSource {
+            allocator: &mut allocator,
+        };
+        space.map_4k(
+            virt,
+            phys,
+            MappingPermissions::ReadWrite,
+            &mut frame_src,
+            &mut table_mem,
+        )?;
+    }
+    let ist1_stack_top = DOUBLE_FAULT_STACK_BASE + DOUBLE_FAULT_STACK_SIZE;
+
     // 4. Map bounded initial kernel heap (with 4 KiB unmapped guard pages before and after).
     let heap_base = KERNEL_HEAP_BASE + PAGE_SIZE;
     let heap_pages = KERNEL_HEAP_INITIAL_SIZE / PAGE_SIZE;
@@ -485,6 +513,7 @@ pub(crate) fn initialize(
     Ok(PreparedVirtualMemory {
         pml4_phys: space.root_phys(),
         stack_top,
+        ist1_stack_top,
         heap_base,
         heap_size: KERNEL_HEAP_INITIAL_SIZE,
         boot_info_phys,

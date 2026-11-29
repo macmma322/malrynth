@@ -72,7 +72,7 @@ readonly KERNEL_RUSTFLAGS LOADER_RUSTFLAGS
 # The exact stage and marker strings the kernel emits. Keep synchronized with
 # `tools/windows/malrynth_tooling/config.py` (`tests/windows-tooling/test_flag_contract.py`
 # verifies both definitions match).
-readonly EXPECTED_BOOT_STAGE="M1B"
+readonly EXPECTED_BOOT_STAGE="M1C"
 readonly BOOT_OK_MARKER="MALRYNTH_M0_BOOT_OK"
 readonly M1A_OK_MARKER="MALRYNTH_M1A_MEMORY_OK"
 readonly M1B_OK_MARKER="MALRYNTH_M1B_VMEM_OK"

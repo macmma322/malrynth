@@ -30,12 +30,11 @@
 
 extern crate alloc;
 
-mod elf;
-
 use alloc::vec::Vec;
 use core::mem::size_of;
 use malboot::{
-    MEMORY_MAP_HEADROOM, MemoryMapError, RawMemoryRegion, memory_map_fits, normalise_memory_regions,
+    MEMORY_MAP_HEADROOM, MemoryMapError, RawMemoryRegion, elf, memory_map_fits,
+    normalise_memory_regions,
 };
 use malrynth_abi::{
     BOOT_ABI_VERSION, BOOT_MAGIC, BOOTSTRAP_IDENTITY_LIMIT, BootInfo, Framebuffer,
@@ -53,6 +52,8 @@ const KERNEL_PATH: &uefi::CStr16 = cstr16!("\\malrynth\\kernel.elf");
 
 /// Upper bound on `PT_LOAD` segments.
 const MAX_LOAD_SEGMENTS: usize = MAX_KERNEL_SEGMENTS;
+/// Upper bound on the physical kernel span before Malrynth-owned page tables exist.
+const MAX_KERNEL_PHYS_SPAN: u64 = 4 * 1024 * 1024;
 
 /// Upper bound on normalised memory regions handed to the kernel.
 ///
@@ -89,6 +90,13 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
 
     // ---- 1. Read the kernel image from the ESP ------------------------------------
     let kernel_bytes = read_kernel_image()?;
+    if kernel_bytes.len() > elf::MAX_KERNEL_FILE_SIZE {
+        uefi::println!(
+            "malboot: kernel.elf exceeds the {} MiB file limit",
+            elf::MAX_KERNEL_FILE_SIZE / (1024 * 1024)
+        );
+        return Err(Status::LOAD_ERROR);
+    }
     uefi::println!("malboot: kernel.elf loaded, {} bytes", kernel_bytes.len());
 
     // ---- 2. Parse and place the kernel --------------------------------------------
@@ -111,7 +119,10 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     })?;
     let segments = &segments[..segment_count];
 
-    let (low, high) = elf::image_phys_extent(segments);
+    let (low, high) = elf::image_phys_extent(segments).map_err(|error| {
+        uefi::println!("malboot: invalid kernel physical extent: {error:?}");
+        Status::LOAD_ERROR
+    })?;
     if low != KERNEL_PHYS_BASE {
         uefi::println!(
             "malboot: kernel physical base {low:#x}, expected {KERNEL_PHYS_BASE:#x} -- \
@@ -122,6 +133,16 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     if high > BOOTSTRAP_IDENTITY_LIMIT {
         uefi::println!(
             "malboot: kernel physical end {high:#x} exceeds bootstrap 4 GiB limit {BOOTSTRAP_IDENTITY_LIMIT:#x}"
+        );
+        return Err(Status::LOAD_ERROR);
+    }
+    if high
+        .checked_sub(low)
+        .is_none_or(|span| span > MAX_KERNEL_PHYS_SPAN)
+    {
+        uefi::println!(
+            "malboot: kernel physical span exceeds {} MiB limit",
+            MAX_KERNEL_PHYS_SPAN / (1024 * 1024)
         );
         return Err(Status::LOAD_ERROR);
     }
@@ -144,6 +165,13 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
         uefi::println!("malboot: invalid entry point {:#x}: {e:?}", image.entry);
         Status::LOAD_ERROR
     })?;
+    if image.entry >= KERNEL_VIRT_BASE || entry_phys != image.entry {
+        uefi::println!(
+            "malboot: entry must be an identity-mapped bootstrap address (vaddr {:#x}, phys {entry_phys:#x})",
+            image.entry
+        );
+        return Err(Status::LOAD_ERROR);
+    }
 
     let image_size = high - low;
     let page_count = pages_for(image_size);
@@ -169,7 +197,9 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     unsafe {
         core::ptr::write_bytes(low as *mut u8, 0, page_count * 4096);
         for segment in segments {
-            let src = image.segment_bytes(segment);
+            let src = image
+                .segment_bytes(segment)
+                .map_err(|_| Status::LOAD_ERROR)?;
             core::ptr::copy_nonoverlapping(src.as_ptr(), segment.paddr as *mut u8, src.len());
             // Bytes between file_size and mem_size (.bss) are already zero from above.
         }
@@ -269,7 +299,7 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
             width: 0,
             height: 0,
             stride_px: 0,
-            format: PixelFormat::None,
+            format: PixelFormat::None.into(),
         }),
         kernel_phys_base: low,
         kernel_size: image_size,
@@ -413,7 +443,7 @@ fn discover_framebuffer() -> Option<Framebuffer> {
         width: width as u32,
         height: height as u32,
         stride_px: mode.stride() as u32,
-        format,
+        format: format.into(),
     })
 }
 

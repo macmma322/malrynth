@@ -6,6 +6,9 @@
 
 use core::arch::{asm, global_asm};
 
+/// M1C GDT, TSS (`IST1`), 256-entry IDT, exception entry stubs, and fault injection.
+pub mod exceptions;
+
 // Physical entry stub (`.text.boot`) + 9-page bootstrap table arena + 32 KiB dedicated
 // bootstrap stack (`.bss.boot`).
 //
@@ -361,6 +364,18 @@ pub fn read_cr0() -> u64 {
     // SAFETY: reading CR0 at CPL 0 has no side effects.
     unsafe {
         asm!("mov {}, cr0", out(reg) value, options(nomem, nostack, preserves_flags));
+    }
+    value
+}
+
+/// Reads the current `CR2` page-fault linear address register value.
+#[inline]
+#[must_use]
+pub fn read_cr2() -> u64 {
+    let value: u64;
+    // SAFETY: reading CR2 at CPL 0 has no side effects.
+    unsafe {
+        asm!("mov {}, cr2", out(reg) value, options(nomem, nostack, preserves_flags));
     }
     value
 }
