@@ -38,8 +38,8 @@ use malboot::{
     MEMORY_MAP_HEADROOM, MemoryMapError, RawMemoryRegion, memory_map_fits, normalise_memory_regions,
 };
 use malrynth_abi::{
-    BOOT_ABI_VERSION, BOOT_MAGIC, BootInfo, Framebuffer, KERNEL_PHYS_BASE, KernelEntry, MemoryKind,
-    MemoryRegion, PixelFormat,
+    BOOT_ABI_VERSION, BOOT_MAGIC, BootInfo, Framebuffer, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE,
+    KernelEntry, KernelSegment, MAX_KERNEL_SEGMENTS, MemoryKind, MemoryRegion, PixelFormat,
 };
 use uefi::boot::{self, AllocateType, MemoryType};
 use uefi::mem::memory_map::MemoryMap;
@@ -50,8 +50,8 @@ use uefi::{Status, cstr16};
 /// Where the kernel image is expected on the EFI System Partition.
 const KERNEL_PATH: &uefi::CStr16 = cstr16!("\\malrynth\\kernel.elf");
 
-/// Upper bound on `PT_LOAD` segments. The Malrynth kernel has three (text, rodata, data).
-const MAX_LOAD_SEGMENTS: usize = 16;
+/// Upper bound on `PT_LOAD` segments.
+const MAX_LOAD_SEGMENTS: usize = MAX_KERNEL_SEGMENTS;
 
 /// Upper bound on normalised memory regions handed to the kernel.
 ///
@@ -95,9 +95,11 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
 
     let mut segments = [elf::LoadSegment {
         vaddr: 0,
+        paddr: 0,
         file_offset: 0,
         file_size: 0,
         mem_size: 0,
+        flags: 0,
     }; MAX_LOAD_SEGMENTS];
     let segment_count = image.load_segments(&mut segments).map_err(|e| {
         uefi::println!("malboot: bad program headers: {e:?}");
@@ -105,20 +107,23 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     })?;
     let segments = &segments[..segment_count];
 
-    let (low, high) = elf::image_extent(segments);
+    let (low, high) = elf::image_phys_extent(segments);
     if low != KERNEL_PHYS_BASE {
         uefi::println!(
-            "malboot: kernel linked at {low:#x}, expected {KERNEL_PHYS_BASE:#x} -- \
+            "malboot: kernel physical base {low:#x}, expected {KERNEL_PHYS_BASE:#x} -- \
              loader and kernel disagree"
         );
         return Err(Status::LOAD_ERROR);
     }
+    let entry_phys = elf::entry_phys_address(segments, image.entry).map_err(|e| {
+        uefi::println!("malboot: invalid entry point {:#x}: {e:?}", image.entry);
+        Status::LOAD_ERROR
+    })?;
 
     let image_size = high - low;
     let page_count = pages_for(image_size);
 
-    // The kernel is not relocatable at M0, so this must be the exact address or nothing.
-    // AllocateType::Address makes the firmware refuse rather than quietly relocate.
+    // Allocate the exact physical span requested by the kernel ELF.
     boot::allocate_pages(
         AllocateType::Address(low),
         MemoryType::LOADER_DATA,
@@ -134,18 +139,18 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
 
     // SAFETY: the firmware just granted exclusive ownership of `page_count` pages starting
     // at `low`, and every segment lies inside `[low, high)` by construction of
-    // `image_extent`. The destination cannot overlap `kernel_bytes`, which the firmware
+    // `image_phys_extent`. The destination cannot overlap `kernel_bytes`, which the firmware
     // allocated separately.
     unsafe {
         core::ptr::write_bytes(low as *mut u8, 0, page_count * 4096);
         for segment in segments {
             let src = image.segment_bytes(segment);
-            core::ptr::copy_nonoverlapping(src.as_ptr(), segment.vaddr as *mut u8, src.len());
+            core::ptr::copy_nonoverlapping(src.as_ptr(), segment.paddr as *mut u8, src.len());
             // Bytes between file_size and mem_size (.bss) are already zero from above.
         }
     }
     uefi::println!(
-        "malboot: kernel placed at {low:#x}..{high:#x} ({} KiB), entry {:#x}",
+        "malboot: kernel placed at phys {low:#x}..{high:#x} ({} KiB), entry phys {entry_phys:#x} (vaddr {:#x})",
         image_size / 1024,
         image.entry
     );
@@ -213,6 +218,17 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     };
 
     // ---- 7. Fill the handoff block and enter the kernel ---------------------------
+    let mut abi_segments = [KernelSegment::EMPTY; MAX_KERNEL_SEGMENTS];
+    for (idx, seg) in segments.iter().enumerate() {
+        abi_segments[idx] = KernelSegment {
+            virt_addr: seg.vaddr,
+            phys_addr: seg.paddr,
+            mem_size: seg.mem_size,
+            flags: seg.flags,
+            _reserved: 0,
+        };
+    }
+
     let info = BootInfo {
         magic: BOOT_MAGIC,
         abi_version: BOOT_ABI_VERSION,
@@ -234,17 +250,20 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
         kernel_size: image_size,
         uefi_system_table_phys: system_table,
         acpi_rsdp_phys: rsdp,
+        kernel_virt_base: KERNEL_VIRT_BASE,
+        kernel_segment_count: segments.len() as u32,
+        _pad1: 0,
+        kernel_segments: abi_segments,
     };
 
     // SAFETY: `info_ptr` is a valid, zeroed, correctly aligned allocation for one
     // `BootInfo` in LOADER_DATA memory, which outlives this loader.
     unsafe { core::ptr::write(info_ptr, info) };
 
-    // SAFETY: `image.entry` is the entry address of an ELF the firmware confirmed we placed
-    // at exactly `low`, and the kernel declares this exact signature via
-    // `malrynth_abi::KernelEntry`. The kernel never returns.
-    let entry: KernelEntry = unsafe { core::mem::transmute(image.entry as *const ()) };
-    unsafe { entry(info_ptr) }
+    // SAFETY: `entry_phys` is the placed physical address of the ELF entry point inside a
+    // verified `PT_LOAD` segment, and the kernel declares `KernelEntry`. The kernel never returns.
+    let entry: KernelEntry = unsafe { core::mem::transmute(entry_phys as *const ()) };
+    unsafe { entry(info_ptr as u64) }
 }
 
 /// Reads `\malrynth\kernel.elf` from the volume this loader was booted from.
@@ -262,13 +281,17 @@ fn read_kernel_image() -> Result<Vec<u8>, Status> {
         })
 }
 
-/// Allocates `count` zeroed, aligned `T` in memory that survives `ExitBootServices`.
+/// Allocates `count` zeroed, aligned `T` in `< 4 GiB` memory that survives `ExitBootServices`
+/// and remains visible in the kernel `.boot` physical trampoline identity map.
 fn allocate_zeroed<T>(count: usize) -> Result<*mut T, Status> {
-    let bytes = size_of::<T>() * count;
+    let bytes = size_of::<T>()
+        .checked_mul(count)
+        .ok_or(Status::INVALID_PARAMETER)?;
+    let pages = pages_for(bytes as u64);
     let ptr = boot::allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(0xFFFF_FFFF),
         MemoryType::LOADER_DATA,
-        pages_for(bytes as u64) as usize,
+        pages,
     )
     .map_err(|e| {
         uefi::println!(
@@ -281,7 +304,7 @@ fn allocate_zeroed<T>(count: usize) -> Result<*mut T, Status> {
     // SAFETY: the firmware granted at least `bytes` bytes at `ptr`. Page allocations are
     // 4096-byte aligned, which satisfies the alignment of every type used here.
     unsafe {
-        core::ptr::write_bytes(ptr.as_ptr(), 0, pages_for(bytes as u64) as usize * 4096);
+        core::ptr::write_bytes(ptr.as_ptr(), 0, pages * 4096);
     }
     Ok(ptr.as_ptr().cast())
 }

@@ -53,7 +53,7 @@ REMAP_FLAGS=(
 #
 # `relocation-model=static` avoids GOT-relative addressing in an image that is loaded at a
 # fixed address and never relocated.
-KERNEL_RUSTFLAGS="-C relocation-model=static -C force-frame-pointers=yes ${REMAP_FLAGS[*]}"
+KERNEL_RUSTFLAGS="-C relocation-model=static -C code-model=kernel -C force-frame-pointers=yes ${REMAP_FLAGS[*]}"
 # `/Brepro` is the MSVC/LLD reproducible-build switch. Without it, lld-link stamps the
 # PE COFF header and the debug directory with wall-clock time, so two builds of identical
 # source differ by 10 bytes. `/Brepro` replaces the timestamp with a content hash.

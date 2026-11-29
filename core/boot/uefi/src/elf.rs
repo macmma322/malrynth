@@ -1,13 +1,8 @@
 //! A deliberately minimal ELF64 program-header loader.
 //!
 //! This parses only what is required to load a static, non-relocatable `ET_EXEC` x86-64
-//! image: the header, and the `PT_LOAD` program headers. It does not handle dynamic
-//! linking, relocations, or section headers, because the Malrynth kernel has none of those.
-//!
-//! Every field is read with explicit little-endian byte extraction from a `&[u8]` rather
-//! than by casting to a `#[repr(C)]` struct. The file buffer has no alignment guarantee,
-//! so casting would be undefined behaviour; bounds-checked slicing also makes a truncated
-//! or hostile image a clean error instead of an out-of-bounds read.
+//! image: the header, and the `PT_LOAD` program headers, including physical load addresses
+//! (`p_paddr`) and segment permissions (`p_flags`) for M1B W^X enforcement.
 
 /// Errors that can arise while parsing or loading an ELF image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,14 +13,18 @@ pub enum ElfError {
     BadMagic,
     /// Not a 64-bit little-endian ELF.
     NotElf64Le,
-    /// Not `ET_EXEC`; Malrynth's M0 kernel is a fixed-address executable.
+    /// Not `ET_EXEC`; Malrynth's kernel is a static non-relocatable executable.
     NotExecutable,
     /// Not `EM_X86_64`.
     WrongArchitecture,
-    /// A `PT_LOAD` segment declares `p_filesz > p_memsz`, which is malformed.
+    /// A `PT_LOAD` segment declares `p_filesz > p_memsz` or overflows address arithmetic.
     BadSegmentSize,
     /// The image contains no loadable segments.
     NoLoadableSegments,
+    /// A `PT_LOAD` segment requested simultaneous write and execute permissions (W^X violation).
+    WritableExecutableSegment,
+    /// The ELF entry virtual address is not covered by any `PT_LOAD` segment.
+    EntryNotMapped,
 }
 
 const EI_NIDENT: usize = 16;
@@ -35,24 +34,30 @@ const ELFDATA2LSB: u8 = 1;
 const ET_EXEC: u16 = 2;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
 
 /// One loadable segment, already resolved into a copy plan.
 #[derive(Debug, Clone, Copy)]
 pub struct LoadSegment {
-    /// Virtual (at M0, physical) address at which this segment must be placed.
+    /// Virtual address (`p_vaddr`).
     pub vaddr: u64,
+    /// Physical placement address (`p_paddr`).
+    pub paddr: u64,
     /// Offset of the segment's bytes within the file.
     pub file_offset: u64,
     /// Number of bytes present in the file.
     pub file_size: u64,
     /// Size of the segment in memory; bytes beyond `file_size` must be zeroed.
     pub mem_size: u64,
+    /// ELF `p_flags` (`PF_R`, `PF_W`, `PF_X`).
+    pub flags: u32,
 }
 
 /// A parsed ELF64 image.
 pub struct ElfImage<'a> {
     data: &'a [u8],
-    /// The image entry point address.
+    /// The image entry point virtual address.
     pub entry: u64,
     phoff: u64,
     phentsize: u16,
@@ -87,31 +92,38 @@ impl<'a> ElfImage<'a> {
         })
     }
 
-    /// Returns the loadable segments, in file order.
-    ///
-    /// `out` must be large enough for all `PT_LOAD` segments; excess segments are an error
-    /// rather than a silent truncation, because a partially loaded kernel is worse than a
-    /// refused boot.
+    /// Returns the loadable segments, in file order, enforcing W^X on every `PT_LOAD`.
     pub fn load_segments(&self, out: &mut [LoadSegment]) -> Result<usize, ElfError> {
         let mut count = 0usize;
 
-        for index in 0..self.phnum as u64 {
-            let base = (self.phoff + index * self.phentsize as u64) as usize;
+        for index in 0..u64::from(self.phnum) {
+            let offset = index
+                .checked_mul(u64::from(self.phentsize))
+                .ok_or(ElfError::Truncated)?;
+            let base_u64 = self.phoff.checked_add(offset).ok_or(ElfError::Truncated)?;
+            let base = usize::try_from(base_u64).map_err(|_| ElfError::Truncated)?;
+            base.checked_add(48).ok_or(ElfError::Truncated)?;
 
             if read_u32(self.data, base)? != PT_LOAD {
                 continue;
             }
 
+            let flags = read_u32(self.data, base + 4)?;
             let file_offset = read_u64(self.data, base + 8)?;
             let vaddr = read_u64(self.data, base + 16)?;
+            let paddr = read_u64(self.data, base + 24)?;
             let file_size = read_u64(self.data, base + 32)?;
             let mem_size = read_u64(self.data, base + 40)?;
 
+            if (flags & PF_W) != 0 && (flags & PF_X) != 0 {
+                return Err(ElfError::WritableExecutableSegment);
+            }
             if file_size > mem_size {
                 return Err(ElfError::BadSegmentSize);
             }
-            // Verify the segment's bytes are actually present in the file before the
-            // caller is invited to copy them.
+            if vaddr.checked_add(mem_size).is_none() || paddr.checked_add(mem_size).is_none() {
+                return Err(ElfError::BadSegmentSize);
+            }
             let end = file_offset
                 .checked_add(file_size)
                 .ok_or(ElfError::BadSegmentSize)?;
@@ -124,9 +136,11 @@ impl<'a> ElfImage<'a> {
 
             out[count] = LoadSegment {
                 vaddr,
+                paddr,
                 file_offset,
                 file_size,
                 mem_size,
+                flags,
             };
             count += 1;
         }
@@ -145,34 +159,50 @@ impl<'a> ElfImage<'a> {
     }
 }
 
-/// Computes the inclusive address span covered by `segments`.
-///
-/// Returns `(lowest_vaddr, highest_end)`. The loader allocates this whole span as one
-/// contiguous region so that a single `AllocateType::Address` request either succeeds or
-/// fails cleanly, rather than leaving the image half-placed.
+/// Computes the inclusive physical address span covered by `segments` (`p_paddr`).
 #[must_use]
-pub fn image_extent(segments: &[LoadSegment]) -> (u64, u64) {
+pub fn image_phys_extent(segments: &[LoadSegment]) -> (u64, u64) {
     let mut low = u64::MAX;
     let mut high = 0u64;
     for segment in segments {
-        low = low.min(segment.vaddr);
-        high = high.max(segment.vaddr + segment.mem_size);
+        low = low.min(segment.paddr);
+        high = high.max(segment.paddr + segment.mem_size);
     }
     (low, high)
 }
 
+/// Translates the ELF virtual entry point into its placed physical address inside an
+/// executable (`PF_X`) `PT_LOAD` segment.
+pub fn entry_phys_address(segments: &[LoadSegment], entry_vaddr: u64) -> Result<u64, ElfError> {
+    for segment in segments {
+        if (segment.flags & PF_X) != 0
+            && entry_vaddr >= segment.vaddr
+            && segment
+                .vaddr
+                .checked_add(segment.mem_size)
+                .is_some_and(|end| entry_vaddr < end)
+        {
+            return Ok(segment.paddr + (entry_vaddr - segment.vaddr));
+        }
+    }
+    Err(ElfError::EntryNotMapped)
+}
+
 fn read_u16(data: &[u8], offset: usize) -> Result<u16, ElfError> {
-    let bytes = data.get(offset..offset + 2).ok_or(ElfError::Truncated)?;
+    let end = offset.checked_add(2).ok_or(ElfError::Truncated)?;
+    let bytes = data.get(offset..end).ok_or(ElfError::Truncated)?;
     Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
 }
 
 fn read_u32(data: &[u8], offset: usize) -> Result<u32, ElfError> {
-    let b = data.get(offset..offset + 4).ok_or(ElfError::Truncated)?;
+    let end = offset.checked_add(4).ok_or(ElfError::Truncated)?;
+    let b = data.get(offset..end).ok_or(ElfError::Truncated)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
 fn read_u64(data: &[u8], offset: usize) -> Result<u64, ElfError> {
-    let b = data.get(offset..offset + 8).ok_or(ElfError::Truncated)?;
+    let end = offset.checked_add(8).ok_or(ElfError::Truncated)?;
+    let b = data.get(offset..end).ok_or(ElfError::Truncated)?;
     Ok(u64::from_le_bytes([
         b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
     ]))

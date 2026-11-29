@@ -339,6 +339,28 @@ impl<'a> BitmapAllocator<'a> {
         })
     }
 
+    /// Reconstructs an initialized allocator over relocated bitmap slices (used across `CR3`
+    /// transition into the RAM-only direct map).
+    pub fn from_existing(
+        regions: &'a [CanonicalRegion],
+        available: &'a mut [u64],
+        allocated: &'a mut [u64],
+        accounting: Accounting,
+    ) -> Result<Self, MapError> {
+        let words_u64 = accounting.allocatable.div_ceil(64);
+        let words = usize::try_from(words_u64).map_err(|_| MapError::BitmapCapacity)?;
+        if available.len() < words || allocated.len() < words {
+            return Err(MapError::BitmapCapacity);
+        }
+        Ok(Self {
+            regions,
+            available: &mut available[..words],
+            allocated: &mut allocated[..words],
+            managed_frames: accounting.allocatable,
+            accounting,
+        })
+    }
+
     /// Allocates the lowest-numbered free frame.
     pub fn allocate(&mut self) -> Option<PhysicalFrame> {
         for (word_index, (&available, allocated)) in self
