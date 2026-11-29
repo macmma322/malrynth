@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Atomically claim a task identifier for the current worktree/session.
+# Usage: tools/claim-task <task-id> [owner] | tools/claim-task --release <task-id> [owner]
+set -Eeuo pipefail
+ROOT="$(git rev-parse --show-toplevel)"
+CLAIM_ROOT="${MALRYNTH_CLAIM_DIR:-$(git -C "${ROOT}" rev-parse --git-path malrynth-task-claims)}"
+usage() { printf 'usage: %s <task-id> [owner] | %s --release <task-id>\n' "$0" "$0" >&2; exit 2; }
+if [[ "${1:-}" == "--release" ]]; then
+    [[ $# -ge 2 && $# -le 3 ]] || usage
+else
+    [[ $# -ge 1 && $# -le 2 ]] || usage
+fi
+release=0
+if [[ "$1" == "--release" ]]; then release=1; shift; [[ $# -ge 1 && $# -le 2 ]] || usage; fi
+task="$1"
+[[ "$task" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "invalid task id: ${task}" >&2; exit 2; }
+claim="${CLAIM_ROOT}/${task}"
+owner="${2:-${USER:-unknown}@$(hostname)}"
+if (( release )); then
+    [[ -d "$claim" ]] || { echo "no claim exists: ${task}" >&2; exit 1; }
+    [[ -f "${claim}/owner" && "$(cat "${claim}/owner")" == "$owner" ]] || {
+        echo "claim owner mismatch: ${task}" >&2; exit 1; }
+    rm -f "${claim}/owner" "${claim}/branch" "${claim}/claimed-at"
+    rmdir "$claim"
+    echo "released ${task}"
+    exit 0
+fi
+mkdir -p "${CLAIM_ROOT}"
+if ! mkdir "$claim" 2>/dev/null; then
+    echo "task already claimed: ${task}" >&2
+    exit 1
+fi
+printf '%s\n' "$owner" > "${claim}/owner"
+git -C "${ROOT}" branch --show-current > "${claim}/branch"
+date -u +%Y-%m-%dT%H:%M:%SZ > "${claim}/claimed-at"
+echo "claimed ${task} as ${owner}"

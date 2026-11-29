@@ -33,6 +33,7 @@ step() {
     if "$@"; then ok "${name}"; else fail "${name}"; failures=$((failures + 1)); fi
 }
 
+step "engineering adoption" "${MALRYNTH_ROOT}/tools/check-adoption"
 step "formatting"       cargo fmt --all -- --check
 step "lint (abi, host)" cargo clippy -p malrynth-abi --all-targets -- -D warnings
 step "lint (loader)"    env RUSTFLAGS="${LOADER_RUSTFLAGS}" \

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Validates the project-local engineering adoption without changing the host.
+set -Eeuo pipefail
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+MANIFEST_ONLY=0
+[[ "${1:-}" == "--manifest-only" ]] && MANIFEST_ONLY=1
+failures=0
+check() {
+    if "$@"; then printf '  ok   %s\n' "$*"; else printf '  FAIL %s\n' "$*" >&2; failures=$((failures + 1)); fi
+}
+check_not_contains() {
+    if grep -q "$1" "$2"; then printf '  FAIL grep -q %s %s\n' "$1" "$2" >&2; failures=$((failures + 1)); else printf '  ok   no %s in %s\n' "$1" "$2"; fi
+}
+for file in AGENTS.md CLAUDE.md GEMINI.md docs/operations/ENGINEERING-POLICY.md \
+    docs/operations/AGENT-ROLES.md docs/operations/ENGINEERING-WORKFLOWS.md \
+    docs/operations/ENGINEERING-ADOPTION.md manifests/capabilities.toml; do
+    check test -s "$ROOT/$file"
+done
+for file in AGENTS.md CLAUDE.md GEMINI.md; do
+    check grep -q 'docs/operations/ENGINEERING-POLICY.md' "$ROOT/$file"
+    check_not_contains '<PLACEHOLDER>' "$ROOT/$file"
+done
+check grep -q 'Independent security and architecture reviewer' "$ROOT/docs/operations/AGENT-ROLES.md"
+check grep -q 'guidance-only' "$ROOT/manifests/capabilities.toml"
+check grep -q 'engineering-environment@80af571bc7caab778d4491077c90e78c84faf3b1' "$ROOT/docs/operations/ENGINEERING-ADOPTION.md"
+check grep -q 'engineering-blueprint@f78799f38fd8ffcaa68e0e3f88e7227571141d54' "$ROOT/docs/operations/ENGINEERING-ADOPTION.md"
+if command -v python3 >/dev/null 2>&1; then
+    check python3 - "$ROOT/manifests/capabilities.toml" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+data = tomllib.loads(Path(sys.argv[1]).read_text())
+assert data["schema_version"] == 1
+entries = data["capability"]
+assert entries and all(item["status"] in {"active", "guidance-only", "rejected"} for item in entries)
+assert {item["name"] for item in entries} >= {"malrynth-local-tools", "vercel-skills", "skillfish"}
+PY
+else
+    echo "  FAIL python3 is required to validate the capability manifest" >&2
+    failures=$((failures + 1))
+fi
+if (( MANIFEST_ONLY == 0 )); then
+    sandbox="$(mktemp -d)"
+    cleanup() { rm -rf "$sandbox"; }
+    trap cleanup EXIT
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke check-adoption
+    if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" adoption-smoke duplicate 2>/dev/null; then
+        echo '  FAIL duplicate task claim was accepted' >&2
+        failures=$((failures + 1))
+    else
+        echo '  ok   duplicate task claim was rejected'
+    fi
+    check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke check-adoption
+fi
+if (( failures == 0 )); then
+    echo 'adoption checks passed'
+else
+    echo "${failures} adoption check(s) failed" >&2
+    exit 1
+fi
