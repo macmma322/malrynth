@@ -28,6 +28,8 @@ pub const KERNEL_STACK_SIZE: u64 = 64 * 1024;
 
 /// Base of the explicit MMIO window (`PML4[464..480]`).
 pub const MMIO_WINDOW_BASE: u64 = 0xFFFF_E800_0000_0000;
+/// Exclusive upper bound of the explicit MMIO window (8 TiB).
+pub const MMIO_WINDOW_LIMIT: u64 = 0xFFFF_F000_0000_0000;
 
 /// Base of the higher-half kernel image (`PML4[511]`, top 2 GiB).
 pub const KERNEL_IMAGE_BASE: u64 = 0xFFFF_FFFF_8000_0000;

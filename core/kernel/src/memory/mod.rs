@@ -12,8 +12,8 @@ pub use heap::{FreeListHeap, HeapStats, KernelHeap};
 pub use paging::{
     AddressSpace, DIRECT_MAP_BASE, DIRECT_MAP_LIMIT, DirectMapRange, DirectMapTable, FrameSource,
     KERNEL_HEAP_BASE, KERNEL_HEAP_INITIAL_SIZE, KERNEL_IMAGE_BASE, KERNEL_STACK_GUARD_SIZE,
-    KERNEL_STACK_SIZE, KERNEL_STACK_WINDOW_BASE, MMIO_WINDOW_BASE, MappingPermissions, PageFlags,
-    PageTable, PageTableMemory, PagingError,
+    KERNEL_STACK_SIZE, KERNEL_STACK_WINDOW_BASE, MMIO_WINDOW_BASE, MMIO_WINDOW_LIMIT,
+    MappingPermissions, PageFlags, PageTable, PageTableMemory, PagingError,
 };
 pub use physical::{
     Accounting, BitmapAllocator, CanonicalRegion, FreeError, MapError, OwnershipKind, RawRegion,

@@ -17,38 +17,65 @@
 //!   niche-optimised layouts. Presence is expressed with explicit count/flag fields.
 //! * Fixed-width integers only. `usize` is banned in the handoff structs so the layout
 //!   does not silently change if a 32-bit loader is ever added.
-//! * All addresses are physical and 64-bit. At M0 the kernel runs identity-mapped, so
-//!   physical and virtual coincide; from M1 the kernel builds its own page tables and this
-//!   distinction becomes load-bearing. Fields are named `*_phys` to keep that honest.
+//! * Physical vs. virtual addresses are named `*_phys` / `*_virt` explicitly.
 
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 
 /// Magic value identifying a Malrynth boot handoff block: ASCII `"MALRYNTH"`, big-endian.
-///
-/// The kernel checks this first. A wrong value means the loader and kernel disagree about
-/// the world and the only safe action is to stop.
 pub const BOOT_MAGIC: u64 = 0x4D_41_4C_52_59_4E_54_48;
 
 /// Version of the handoff ABI. Bumped on **any** layout change until the ABI is LOCKED.
-pub const BOOT_ABI_VERSION: u32 = 1;
+///
+/// Version 2 adds higher-half kernel placement (`kernel_virt_base`) and per-segment
+/// `PT_LOAD` permission metadata (`KernelSegment`) for M1B W^X enforcement.
+pub const BOOT_ABI_VERSION: u32 = 2;
 
-/// Physical address at which the loader places the kernel image.
-///
-/// M0 runs identity-mapped under the page tables UEFI left in place, so the kernel is
-/// linked for, and loaded at, a fixed physical address. The loader requests exactly this
-/// address from the firmware and fails loudly if the firmware refuses, rather than
-/// silently relocating a non-relocatable image.
-///
-/// This constant disappears in M1, when the kernel moves to the higher half
-/// (`0xFFFF_FFFF_8000_0000`) under page tables Malrynth builds itself.
+/// Physical base address at which `malboot` places the kernel's physical image span.
 pub const KERNEL_PHYS_BASE: u64 = 0x0000_0000_1000_0000;
 
+/// Canonical higher-half virtual base address of the Malrynth kernel (ADR-0007).
+pub const KERNEL_VIRT_BASE: u64 = 0xFFFF_FFFF_8000_0000;
+
+/// Upper bound on `PT_LOAD` segment descriptors recorded in [`BootInfo`].
+pub const MAX_KERNEL_SEGMENTS: usize = 16;
+
+/// ELF `PF_X` permission flag: segment is executable.
+pub const SEG_FLAG_EXEC: u32 = 1 << 0;
+/// ELF `PF_W` permission flag: segment is writable.
+pub const SEG_FLAG_WRITE: u32 = 1 << 1;
+/// ELF `PF_R` permission flag: segment is readable.
+pub const SEG_FLAG_READ: u32 = 1 << 2;
+
+/// Description of one loaded kernel `PT_LOAD` segment for M1B page-table W^X mapping.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelSegment {
+    /// Virtual address of the segment (`p_vaddr`).
+    pub virt_addr: u64,
+    /// Physical address where `malboot` placed the segment (`p_paddr`).
+    pub phys_addr: u64,
+    /// Size in memory (`p_memsz`), including `.bss` zero-fill.
+    pub mem_size: u64,
+    /// ELF `p_flags` (`SEG_FLAG_READ | SEG_FLAG_WRITE | SEG_FLAG_EXEC`).
+    pub flags: u32,
+    /// Explicit padding so the struct is 32 bytes with no implicit tail padding.
+    pub _reserved: u32,
+}
+
+impl KernelSegment {
+    /// Zeroed empty descriptor.
+    pub const EMPTY: Self = Self {
+        virt_addr: 0,
+        phys_addr: 0,
+        mem_size: 0,
+        flags: 0,
+        _reserved: 0,
+    };
+}
+
 /// Classification of a physical memory region, normalised from the UEFI memory map.
-///
-/// The loader collapses the ~15 UEFI memory types into the few distinctions the kernel
-/// actually acts on. Anything the kernel must not touch becomes [`MemoryKind::Reserved`].
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKind {
@@ -101,9 +128,6 @@ pub enum PixelFormat {
 }
 
 /// A linear framebuffer discovered via the UEFI Graphics Output Protocol.
-///
-/// Present only when [`BootInfo::framebuffer_present`] is non-zero. M0 discovers and
-/// reports the framebuffer but deliberately does **not** draw to it; graphics belong to M6.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct Framebuffer {
@@ -122,9 +146,6 @@ pub struct Framebuffer {
 }
 
 /// The boot information block handed from `malboot` to the Malrynth kernel.
-///
-/// The loader allocates this in memory typed [`MemoryKind::BootInfo`], which survives
-/// `ExitBootServices`, and passes a pointer to it in `rdi` per the SysV AMD64 ABI.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct BootInfo {
@@ -149,24 +170,28 @@ pub struct BootInfo {
     /// Framebuffer description; meaningful only when [`Self::framebuffer_present`] is set.
     pub framebuffer: Framebuffer,
 
-    /// Physical base address at which the kernel image was loaded.
+    /// Physical base address at which the kernel image span was placed.
     pub kernel_phys_base: u64,
-    /// Size in bytes of the loaded kernel image.
+    /// Total physical size in bytes of the loaded kernel span.
     pub kernel_size: u64,
 
     /// Physical address of the UEFI system table, or 0 if unavailable.
-    ///
-    /// Retained for later ACPI/RSDP discovery. M0 records it and does not dereference it.
     pub uefi_system_table_phys: u64,
     /// Physical address of the ACPI 2.0+ RSDP, or 0 if it was not found.
     pub acpi_rsdp_phys: u64,
+
+    /// Canonical higher-half virtual base address of the kernel image.
+    pub kernel_virt_base: u64,
+    /// Number of valid entries in [`Self::kernel_segments`].
+    pub kernel_segment_count: u32,
+    /// Explicit alignment padding.
+    pub _pad1: u32,
+    /// Loaded ELF `PT_LOAD` segments for W^X kernel mapping.
+    pub kernel_segments: [KernelSegment; MAX_KERNEL_SEGMENTS],
 }
 
 impl BootInfo {
     /// Returns `true` if the magic, version and struct size all match this build.
-    ///
-    /// The kernel calls this before touching any other field. Returning `false` means the
-    /// loader and kernel were built from incompatible sources.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         self.magic == BOOT_MAGIC
@@ -180,17 +205,15 @@ impl BootInfo {
 /// `extern "sysv64"` is stated explicitly rather than relying on the target default, so the
 /// calling convention is part of the contract and cannot drift with a target change.
 ///
-/// The function is `unsafe` because calling it transfers permanent control of the machine:
-/// the caller must guarantee that `boot_info` is valid and outlives the call, that
-/// `ExitBootServices` has completed, and that no other CPU is running.
-pub type KernelEntry = unsafe extern "sysv64" fn(boot_info: *const BootInfo) -> !;
+/// # Safety
+///
+/// Called once by `malboot` with the physical address of a valid `BootInfo` block, on a
+/// single CPU, with interrupts disabled. It never returns.
+pub type KernelEntry = unsafe extern "sysv64" fn(boot_info_phys: u64) -> !;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // These assertions are the point of the crate: if the handoff layout changes by
-    // accident, the build must fail rather than produce a kernel that reads garbage.
 
     #[test]
     fn magic_is_ascii_malrynth() {
@@ -202,7 +225,9 @@ mod tests {
         assert_eq!(core::mem::size_of::<MemoryRegion>(), 24);
         assert_eq!(core::mem::align_of::<MemoryRegion>(), 8);
         assert_eq!(core::mem::size_of::<Framebuffer>(), 32);
-        assert_eq!(core::mem::size_of::<BootInfo>(), 112);
+        assert_eq!(core::mem::size_of::<KernelSegment>(), 32);
+        assert_eq!(core::mem::align_of::<KernelSegment>(), 8);
+        assert_eq!(core::mem::size_of::<BootInfo>(), 640);
         assert_eq!(core::mem::align_of::<BootInfo>(), 8);
     }
 
@@ -254,6 +279,10 @@ mod tests {
             kernel_size: 0,
             uefi_system_table_phys: 0,
             acpi_rsdp_phys: 0,
+            kernel_virt_base: KERNEL_VIRT_BASE,
+            kernel_segment_count: 0,
+            _pad1: 0,
+            kernel_segments: [KernelSegment::EMPTY; MAX_KERNEL_SEGMENTS],
         }
     }
 }

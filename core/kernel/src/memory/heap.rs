@@ -70,7 +70,9 @@ impl FreeListHeap {
             return false;
         }
         let raw_start = base as usize;
-        let aligned_start = align_up(raw_start, BLOCK_ALIGN);
+        let Some(aligned_start) = checked_align_up(raw_start, BLOCK_ALIGN) else {
+            return false;
+        };
         let Some(offset) = aligned_start.checked_sub(raw_start) else {
             return false;
         };
@@ -126,21 +128,30 @@ impl FreeListHeap {
             let Some(payload_candidate) = block_start.checked_add(min_block) else {
                 return null_mut();
             };
-            let user_start = align_up(payload_candidate, req_align);
+            let Some(user_start) = checked_align_up(payload_candidate, req_align) else {
+                return null_mut();
+            };
             let alloc_start = user_start - min_block;
             let front_gap = alloc_start - block_start;
 
             // If there is a front gap too small to hold a free block header, advance user_start
             // so the front gap fits a BlockHeader cleanly.
             let (alloc_start, user_start, front_gap) = if front_gap > 0 && front_gap < min_block {
-                let shifted = align_up(block_start + min_block * 2, req_align);
+                let Some(min_shifted) = block_start.checked_add(min_block * 2) else {
+                    return null_mut();
+                };
+                let Some(shifted) = checked_align_up(min_shifted, req_align) else {
+                    return null_mut();
+                };
                 let a_start = shifted - min_block;
                 (a_start, shifted, a_start - block_start)
             } else {
                 (alloc_start, user_start, front_gap)
             };
 
-            let payload_size = align_up(layout.size(), BLOCK_ALIGN);
+            let Some(payload_size) = checked_align_up(layout.size(), BLOCK_ALIGN) else {
+                return null_mut();
+            };
             let Some(needed_end) = user_start.checked_add(payload_size) else {
                 prev = curr;
                 curr = next_block;
@@ -350,9 +361,12 @@ unsafe impl GlobalAlloc for KernelHeap {
     }
 }
 
-const fn align_up(value: usize, align: usize) -> usize {
+const fn checked_align_up(value: usize, align: usize) -> Option<usize> {
     let mask = align - 1;
-    (value + mask) & !mask
+    match value.checked_add(mask) {
+        Some(sum) => Some(sum & !mask),
+        None => None,
+    }
 }
 
 #[cfg(test)]
@@ -361,6 +375,17 @@ mod tests {
 
     #[repr(align(4096))]
     struct Arena([u8; 64 * 1024]);
+
+    #[test]
+    fn huge_alignment_returns_null_without_panicking() {
+        let mut arena = Arena([0u8; 64 * 1024]);
+        let mut heap = FreeListHeap::empty();
+        // SAFETY: `arena` is an owned, aligned stack buffer valid for this test.
+        assert!(unsafe { heap.init(arena.0.as_mut_ptr(), arena.0.len()) });
+        let huge_align = Layout::from_size_align(64, 1usize << 62).unwrap();
+        // SAFETY: single-threaded test owning `heap`.
+        assert!(unsafe { heap.alloc(huge_align) }.is_null());
+    }
 
     #[test]
     fn allocates_aligns_frees_and_coalesces_back_to_baseline() {

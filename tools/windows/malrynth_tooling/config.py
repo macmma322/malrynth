@@ -98,7 +98,12 @@ class MalrynthConfig:
 
     @property
     def kernel_flags_list(self) -> list[str]:
-        return ["-C", "relocation-model=static", "-C", "force-frame-pointers=yes", *self.get_remap_flags()]
+        return [
+            "-C", "relocation-model=static",
+            "-C", "code-model=kernel",
+            "-C", "force-frame-pointers=yes",
+            *self.get_remap_flags(),
+        ]
 
     @property
     def loader_flags_list(self) -> list[str]:

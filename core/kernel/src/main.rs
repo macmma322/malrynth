@@ -1,100 +1,89 @@
-//! The Malrynth kernel — M1A physical-memory ownership.
+//! The Malrynth kernel — M1A physical ownership & M1B higher-half virtual memory.
 //!
 //! # Scope of the current stage
 //!
-//! M1A proves that the kernel can validate the handoff, canonicalize physical ownership, reserve
-//! allocator metadata, run deterministic frame allocation self-checks, and report diagnostics.
+//! M1A validates the boot handoff, canonicalizes physical ownership, reserves metadata, and
+//! owns physical frames. M1B transitions the kernel to the canonical higher half
+//! (`0xFFFF_FFFF_8000_0000`), constructs Malrynth-owned 4-level page tables with strict W^X,
+//! guarded kernel stacks, a RAM-only physical direct map (ADR-0006), explicit MMIO mapping,
+//! and the initial kernel heap (`alloc`).
 //!
-//! There is deliberately no page-table owner, interrupt handling, scheduler, process model,
-//! filesystem, network stack, or graphics here. Those are later M1–M6 stages.
-//!
-//! # State on entry
-//!
-//! * Long mode (64-bit), CPL 0, interrupts disabled by the loader.
-//! * Identity-mapped address space inherited from UEFI; the kernel runs at the physical
-//!   address it was linked for. M1 replaces this with page tables Malrynth builds itself.
-//! * `ExitBootServices` has been called; no firmware boot services remain callable.
-//! * `rdi` holds a `*const BootInfo` per the SysV AMD64 calling convention.
+//! Interrupts, exceptions (M1C), APIC/timers (M1D), ACPI MADT (M1E), SMP (M1F), user mode,
+//! capabilities, IPC, drivers, and graphics remain later stages.
 
 #![no_std]
 #![no_main]
 #![forbid(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 
+extern crate alloc;
+
 mod arch;
 mod debug;
 mod memory_boot;
 mod serial;
 
-use arch::x86_64::halt_forever;
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+use arch::x86_64::{activate_and_switch_stack, halt_forever, read_cr3};
+use core::mem::MaybeUninit;
 use core::panic::PanicInfo;
-use malrynth_abi::{BootInfo, KERNEL_PHYS_BASE, PixelFormat};
+use malrynth_abi::{BootInfo, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, PixelFormat};
+use malrynth_kernel::memory::{
+    DIRECT_MAP_BASE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE, KernelHeap, PhysicalAddress,
+};
+
+#[global_allocator]
+static KERNEL_HEAP: KernelHeap = KernelHeap::new();
 
 /// Kernel version, sourced from the crate manifest so it cannot drift from Cargo.
 const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "-dev");
 
-/// Emitted on the success path and asserted verbatim by the boot smoke test.
-///
-/// The test must never pass merely because QEMU exited. It passes only if this exact
-/// string is observed on the serial console.
-///
-/// Gated out under `panic-test`, where the kernel is expected to panic and must never be
-/// able to emit a success marker even by accident.
 #[cfg(not(feature = "panic-test"))]
 const BOOT_OK_MARKER: &str = "MALRYNTH_M0_BOOT_OK";
 
-/// Emitted on any fault path so the smoke test can fail fast rather than wait for timeout.
 const BOOT_FAIL_MARKER: &str = "MALRYNTH_M0_BOOT_FAIL";
 
+static mut POST_VMEM_CTX: MaybeUninit<memory_boot::PreparedVirtualMemory> = MaybeUninit::uninit();
+
 unsafe extern "C" {
-    /// Start of `.bss`, provided by the linker script.
     static __bss_start: u8;
-    /// End of `.bss`, provided by the linker script.
     static __bss_end: u8;
-    /// Start of the kernel image, provided by the linker script.
     static __kernel_start: u8;
-    /// End of the kernel image, provided by the linker script.
     static __kernel_end: u8;
 }
 
-/// The Malrynth kernel entry point.
-///
-/// Placed in `.text.entry` so the linker script can guarantee it sits at the very start of
-/// the text segment, keeping the entry address stable and easy to verify in a disassembly.
+/// Higher-half kernel entry point jumped to by the physical `.text.boot` trampoline.
 ///
 /// # Safety
 ///
-/// Called exactly once by Malrynth Boot with a valid `BootInfo` pointer, on a single CPU,
-/// with interrupts disabled. It never returns.
+/// Called once by `.text.boot` with `boot_info_phys` pointing to a `BootInfo` block inside
+/// bootstrap-identity-mapped memory, on a single CPU, with interrupts disabled.
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".text.entry")]
-pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
-    // The loader does not zero .bss, so the kernel must do it before touching any static.
-    // SAFETY: single-threaded entry; the symbols come from the linker script and bound a
-    // region that belongs exclusively to this image.
+pub unsafe extern "sysv64" fn kernel_main(boot_info_phys: u64) -> ! {
+    // SAFETY: single-threaded entry; linker symbols bound `.bss` in the higher half.
     unsafe { zero_bss() };
 
-    // SAFETY: first code to touch the UART, on the single early-boot execution context.
+    // SAFETY: first code to touch COM1, single-threaded early boot.
     unsafe { serial::init() };
 
     println!();
     println!("MALRYNTH KERNEL");
     println!("version: {VERSION}");
     println!("arch: x86_64");
-    println!("boot: UEFI");
+    println!("boot: UEFI (higher-half)");
     println!();
 
-    // Refuse to proceed on a handoff we do not understand. A silent mismatch here would
-    // produce a kernel reading arbitrary memory as structured data.
-    if boot_info.is_null() {
-        println!("FATAL: boot info pointer is null");
+    if boot_info_phys == 0 || !boot_info_phys.is_multiple_of(8) {
+        println!("FATAL: boot info physical pointer invalid: {boot_info_phys:#018x}");
         println!("{BOOT_FAIL_MARKER}");
         halt_forever();
     }
 
-    // SAFETY: the loader allocated this block in BootInfo-typed memory that survives
-    // ExitBootServices, and guarantees it outlives the kernel. Non-null was just checked.
-    let info = unsafe { &*boot_info };
+    // SAFETY: `.text.boot` identity-maps `0..4 GiB` during bootstrap, and `malboot` allocated
+    // `BootInfo` in `LOADER_DATA` surviving `ExitBootServices`.
+    let info = unsafe { &*(boot_info_phys as *const BootInfo) };
 
     if !info.is_valid() {
         println!(
@@ -105,38 +94,163 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         halt_forever();
     }
 
-    // The kernel is not relocatable at M0; if the loader placed it elsewhere, every
-    // absolute address in this image is wrong and continuing would corrupt memory.
-    if info.kernel_phys_base != KERNEL_PHYS_BASE {
+    if info.kernel_phys_base != KERNEL_PHYS_BASE || info.kernel_virt_base != KERNEL_VIRT_BASE {
         println!(
-            "FATAL: kernel loaded at {:#018x}, linked for {KERNEL_PHYS_BASE:#018x}",
-            info.kernel_phys_base
+            "FATAL: kernel placement mismatch (phys={:#018x}, virt={:#018x})",
+            info.kernel_phys_base, info.kernel_virt_base
         );
         println!("{BOOT_FAIL_MARKER}");
         halt_forever();
     }
 
-    let _physical_allocator = match memory_boot::initialize(info) {
-        Ok(allocator) => allocator,
+    let prepared = match memory_boot::initialize(info, boot_info_phys) {
+        Ok(state) => state,
         Err(error) => {
-            println!("FATAL: physical-memory initialization rejected: {error}");
+            println!("FATAL: memory initialization rejected: {error}");
             println!("{BOOT_FAIL_MARKER}");
             halt_forever();
         }
     };
+
+    let pml4_phys = prepared.pml4_phys.as_u64();
+    let stack_top = prepared.stack_top;
+
+    // SAFETY: single-core early boot; `POST_VMEM_CTX` is in higher-half `.bss` and written
+    // once before switching `CR3` and `RSP`.
+    let ctx_ptr = unsafe {
+        let slot = &raw mut POST_VMEM_CTX;
+        (*slot).write(prepared);
+        slot as u64
+    };
+
+    // Atomically switch CR3 and RSP to Malrynth-owned 4-level page tables and guarded
+    // higher-half kernel stack with zero stack accesses in between.
+    // SAFETY: `pml4_phys` maps all higher-half kernel segments, direct-mapped `BootInfo` and
+    // allocator metadata, the guarded stack ending at `stack_top`, and the initial heap.
+    unsafe {
+        activate_and_switch_stack(pml4_phys, stack_top, post_vmem_main, ctx_ptr);
+    }
+}
+
+/// Continues kernel boot after switching to Malrynth-owned page tables and guarded stack.
+///
+/// # Safety
+///
+/// Called once via [`activate_and_switch_stack`] with `ctx_ptr` pointing to initialized
+/// `POST_VMEM_CTX`.
+unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
+    // SAFETY: `ctx_ptr` points to the statically allocated `POST_VMEM_CTX` initialized above,
+    // and only this single-core function accesses it.
+    let ctx = unsafe { &mut *(ctx_ptr as *mut memory_boot::PreparedVirtualMemory) };
+
+    // SAFETY: `ctx.heap_base..ctx.heap_base + ctx.heap_size` was mapped `RW-` + `NX` inside
+    // `KERNEL_HEAP_BASE` with flanking unmapped guard pages before `CR3` switched.
+    if !unsafe { KERNEL_HEAP.init(ctx.heap_base as *mut u8, ctx.heap_size as usize) } {
+        println!("FATAL: kernel heap initialization failed");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    // Exercise `extern crate alloc` on the new Malrynth-owned heap and higher-half stack.
+    let heap_baseline = KERNEL_HEAP.stats();
+    {
+        let boxed = Box::new(0x4D41_4C52_594E_5448u64);
+        let mut vec = Vec::with_capacity(16);
+        for value in 0..16u64 {
+            vec.push(value.wrapping_mul(3) ^ *boxed);
+        }
+        if vec.len() != 16 || vec[0] != *boxed {
+            println!("FATAL: kernel alloc self-check mismatch");
+            println!("{BOOT_FAIL_MARKER}");
+            halt_forever();
+        }
+    }
+    let heap_after = KERNEL_HEAP.stats();
+    if heap_after.used_bytes != heap_baseline.used_bytes || heap_after.active_allocations != 0 {
+        println!("FATAL: kernel heap accounting did not restore after drop");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    // Verify CR3 points at the Malrynth-owned PML4 root.
+    if (read_cr3() & !0xFFF) != ctx.pml4_phys.as_u64() {
+        println!("FATAL: active CR3 does not match Malrynth PML4");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    // Rebind the physical frame allocator through the now-active RAM direct map.
+    // SAFETY: `CR3` has already switched to `ctx.pml4_phys`, mapping `AllocatorMetadata`.
+    let mut allocator = match unsafe { memory_boot::bind_post_vmem_allocator(ctx) } {
+        Ok(allocator) => allocator,
+        Err(error) => {
+            println!("FATAL: post-CR3 physical allocator rebind failed: {error}");
+            println!("{BOOT_FAIL_MARKER}");
+            halt_forever();
+        }
+    };
+    let Some(test_frame) = allocator.allocate() else {
+        println!("FATAL: post-CR3 physical frame allocation failed");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    };
+    if allocator.free(test_frame).is_err() || allocator.accounting() != ctx.m1b_accounting {
+        println!("FATAL: post-CR3 physical frame free/accounting failed");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    // Verify ADR-0006 invariant: frame zero (Reserved) must fail closed in the RAM direct map.
+    if ctx
+        .direct_map
+        .phys_to_virt(PhysicalAddress::new(0))
+        .is_some()
+    {
+        println!("FATAL: reserved physical frame 0 exposed in direct map");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    // SAFETY: `ctx.boot_info_virt` was resolved through `direct_map` (`OwnershipKind::BootInfo`)
+    // and remains mapped in the RAM-only direct map after dropping UEFI's identity map.
+    let info = unsafe { &*(ctx.boot_info_virt as *const BootInfo) };
+
+    println!("M1B virtual memory:");
+    println!(
+        "  pml4={:#018x} segments={} leaves={} wx=enforced",
+        ctx.pml4_phys.as_u64(),
+        ctx.segment_count,
+        ctx.leaf_count
+    );
+    println!(
+        "  direct-map: base={:#018x} ranges={} (RAM-only, ADR-0006)",
+        DIRECT_MAP_BASE,
+        ctx.direct_map.ranges().len()
+    );
+    println!(
+        "  guarded stack: {:#018x}..{:#018x} (guard={} KiB)",
+        KERNEL_STACK_WINDOW_BASE + KERNEL_STACK_GUARD_SIZE,
+        ctx.stack_top,
+        KERNEL_STACK_GUARD_SIZE / 1024
+    );
+    println!(
+        "  kernel heap: {:#018x}..{:#018x} ({} KiB, alloc self-check ok)",
+        ctx.heap_base,
+        ctx.heap_base + ctx.heap_size,
+        ctx.heap_size / 1024
+    );
+    println!(
+        "  frames after M1B tables: free={} (allocated={} for tables/stack/heap)",
+        ctx.m1b_accounting.free,
+        ctx.m1a_accounting.free - ctx.m1b_accounting.free
+    );
+    println!("MALRYNTH_M1B_VMEM_OK");
+
     report_framebuffer(info);
-
-    // The loader calls ExitBootServices before entering the kernel, so reaching this point
-    // at all is the proof. It is reported here because the kernel owns the console.
     println!("boot services exited");
-
     report_image_extent(info);
-
     println!("kernel entered successfully");
 
-    // The panic path is a correctness-critical path that is never exercised by a healthy
-    // boot, so it is tested deliberately rather than assumed to work. Enabled only by the
-    // `panic-test` cargo feature, which is never set for a shipped kernel.
     #[cfg(feature = "panic-test")]
     {
         println!();
@@ -144,8 +258,6 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
         provoke_panic();
     }
 
-    // M0 terminates here by design. M1 replaces this with physical memory management,
-    // paging, exceptions, interrupts, timers and SMP bring-up.
     #[cfg(not(feature = "panic-test"))]
     {
         println!();
@@ -155,9 +267,6 @@ pub unsafe extern "sysv64" fn _start(boot_info: *const BootInfo) -> ! {
 }
 
 /// Reports the framebuffer, if the loader discovered one.
-///
-/// M0 reports and does not draw. Graphics belong to M6, and drawing here would create a
-/// dependency on a framebuffer layout that has not been specified.
 fn report_framebuffer(info: &BootInfo) {
     if info.framebuffer_present == 0 {
         println!("framebuffer NOT PRESENT");
@@ -176,24 +285,22 @@ fn report_framebuffer(info: &BootInfo) {
     );
 }
 
-/// Reports where the kernel image actually landed, for size budgeting and symbolisation.
+/// Reports where the kernel image sits in virtual and physical memory.
 fn report_image_extent(info: &BootInfo) {
-    // Only the addresses of these linker-defined symbols are taken, never their contents,
-    // so no unsafe is required: `&raw const` does not read the (nonexistent) value.
     let (start, end) = (
         (&raw const __kernel_start) as u64,
         (&raw const __kernel_end) as u64,
     );
     println!(
-        "kernel image: {:#018x}..{:#018x} ({} KiB, {} KiB loaded)",
+        "kernel image: virt {:#018x}..{:#018x} ({} KiB), phys {:#018x} ({} KiB loaded)",
         start,
         end,
         (end - start) / 1024,
+        info.kernel_phys_base,
         info.kernel_size / 1024
     );
 }
 
-/// Calls through two frames so the test backtrace has something to walk.
 #[cfg(feature = "panic-test")]
 #[inline(never)]
 fn provoke_panic() -> ! {
@@ -210,9 +317,7 @@ fn provoke_panic() -> ! {
 ///
 /// Must be called exactly once, before any static is read, on the single early-boot CPU.
 unsafe fn zero_bss() {
-    // SAFETY: the linker script places `__bss_start`/`__bss_end` around a contiguous
-    // region owned solely by this image. Writing zeroes over it is the defined
-    // initialisation of `.bss`, and no static has been read yet per the fn contract.
+    // SAFETY: linker symbols `__bss_start`/`__bss_end` bound `.bss` in the higher half.
     unsafe {
         let start = (&raw const __bss_start) as *mut u8;
         let end = &raw const __bss_end;
@@ -221,11 +326,6 @@ unsafe fn zero_bss() {
     }
 }
 
-/// Kernel panic handler.
-///
-/// Prints the panic location and message to serial, emits the failure marker so CI fails
-/// immediately rather than on timeout, and halts. It must not allocate, must not unwind,
-/// and must not itself panic.
 #[panic_handler]
 fn panic(info: &PanicInfo<'_>) -> ! {
     let backtrace = debug::capture();
@@ -242,8 +342,6 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     }
     println!("  {}", info.message());
 
-    // Captured at handler entry, before any printing perturbs the stack, so the trace
-    // reflects the panic site rather than the panic handler's own frames.
     debug::print(&backtrace);
 
     println!("{BOOT_FAIL_MARKER}");
