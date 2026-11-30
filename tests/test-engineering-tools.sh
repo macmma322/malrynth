@@ -31,6 +31,17 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Entry points must remain executable in the committed tree even on file systems that ignore mode bits.
+for entrypoint in tools/check-fault-path tools/check-m1d-timer tools/fuzz-elf tools/usb-creator-gui; do
+    if git -C "$ROOT" ls-files --error-unmatch -- "$entrypoint" >/dev/null 2>&1; then
+        mode="$(git -C "$ROOT" ls-files -s -- "$entrypoint" | awk '{print $1}')"
+        [[ "$mode" == 100755 ]] || {
+            echo "committed entrypoint is not executable: $entrypoint ($mode)" >&2
+            exit 1
+        }
+    fi
+done
+
 git -C "$ROOT" worktree add --detach "$ONE" HEAD >/dev/null
 git -C "$ROOT" worktree add --detach "$TWO" HEAD >/dev/null
 
