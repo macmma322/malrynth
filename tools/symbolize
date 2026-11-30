@@ -83,17 +83,12 @@ def read_symbols(path: Path) -> list[tuple[int, int, str]]:
     return symbols
 
 
-def image_range(path: Path) -> tuple[int, int]:
-    """Return the [lowest, highest) virtual address covered by PT_LOAD segments.
-
-    Used to tell two very different situations apart: an address the kernel image simply
-    does not contain (a malboot or firmware frame -- expected, and not a failure), versus an
-    address inside the kernel that no symbol covers (a genuine resolution gap).
-    """
+def image_ranges(path: Path) -> list[tuple[int, int]]:
+    """Return the `(vaddr, vaddr + memsz)` spans covered by `PT_LOAD` segments."""
     data = path.read_bytes()
     e_phoff, = struct.unpack_from("<Q", data, 0x20)
     e_phentsize, e_phnum = struct.unpack_from("<HH", data, 0x36)
-    low, high = None, 0
+    ranges: list[tuple[int, int]] = []
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
         p_type, = struct.unpack_from("<I", data, off)
@@ -101,9 +96,9 @@ def image_range(path: Path) -> tuple[int, int]:
             continue
         p_vaddr, = struct.unpack_from("<Q", data, off + 0x10)
         p_memsz, = struct.unpack_from("<Q", data, off + 0x28)
-        low = p_vaddr if low is None else min(low, p_vaddr)
-        high = max(high, p_vaddr + p_memsz)
-    return (low or 0), high
+        if p_memsz > 0:
+            ranges.append((p_vaddr, p_vaddr + p_memsz))
+    return ranges
 
 
 def resolve(symbols: list[tuple[int, int, str]], address: int) -> tuple[str, int] | None:
@@ -230,13 +225,13 @@ def main() -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    low, high = image_range(args.kernel)
+    ranges = image_ranges(args.kernel)
     print(f"resolving against {args.kernel}")
-    print(f"  image {low:#x}..{high:#x}, {len(symbols)} function symbols")
+    print(f"  {len(ranges)} PT_LOAD segment(s), {len(symbols)} function symbols")
 
     unresolved = 0
     for index, address in enumerate(addresses):
-        if not (low <= address < high):
+        if not any(low <= address < high for low, high in ranges):
             # Frames below the kernel belong to malboot or firmware. This is normal: the
             # chain walks out of the kernel and into whoever called it.
             print(f"  #{index}  {address:#018x}  <outside kernel image: loader/firmware frame>")

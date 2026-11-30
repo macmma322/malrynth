@@ -385,6 +385,12 @@ def find_ovmf(
         Path(r"C:\ProgramData\chocolatey\lib\edk2-ovmf"),
         Path(user_profile) / "scoop" / "apps" / "edk2" / "current",
     ])
+    if sys.platform != "win32":
+        search_dirs.extend([
+            Path("/usr/share/OVMF"),
+            Path("/usr/share/edk2/ovmf"),
+            Path("/usr/share/qemu"),
+        ])
 
     pair_names = [
         ("OVMF_CODE_4M.fd", "OVMF_VARS_4M.fd"),

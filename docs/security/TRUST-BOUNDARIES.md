@@ -33,10 +33,12 @@ unaligned buffer. *Not validated:* authenticity. There is no signature check, so
 who can write to the ESP can replace the kernel. This is **accepted and documented** for M0;
 Secure Boot and image signing are M5.
 
-**B3 — loader → kernel.** The kernel validates magic, ABI version and struct size before
-touching any other field, and refuses to run if the load address disagrees with its link
-address. A mismatch here would otherwise produce a kernel interpreting arbitrary memory as
-structured data — a silent failure, which is the worst kind.
+**B3 — loader → kernel.** The kernel validates raw `BootInfo` pointer bounds (`< 4 GiB`, 8-byte
+aligned) and reads only integer header fields (`magic`, `abi_version == 3`, `struct_size`) before
+constructing `&BootInfo`. Wire enum codes (`MemoryKind`, `PixelFormat`) are transmitted as `u32`
+integers and checked via `TryFrom<u32>`, and the kernel refuses to run if placement addresses or
+`PT_LOAD` W^X segment descriptors fail validation. A mismatch here would otherwise produce a
+kernel interpreting arbitrary memory as structured data — a silent failure, which is the worst kind.
 
 ## Planned boundaries (not implemented)
 

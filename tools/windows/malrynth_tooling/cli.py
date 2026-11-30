@@ -9,12 +9,21 @@ import sys
 from pathlib import Path
 
 from .build import build_image
-from .config import MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
+from .config import EXPECTED_BOOT_STAGE, MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
 from .doctor import run_doctor
+from .hardware import compatibility_profile, inspect_hardware
 from .pe_diff import diff_pe
 from .pe_inspect import format_pe_report, inspect_pe
 from .panic import check_panic_path
 from .runner import run_qemu_boot
+from .usb import (
+    create_mock_image,
+    manifest_sidecar_path,
+    plan_usb_image,
+    verify_bootable_disk_image,
+    verify_mock_image,
+)
+from .usb_gui import launch_usb_gui, run_gui_self_test
 from .util import format_fail, format_info, format_ok, format_warn
 from .verify import validate_kernel_elf, validate_loader_pe
 
@@ -55,6 +64,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         interactive=args.interactive,
         quiet=args.quiet,
         memory_mib=args.memory_mib,
+        expected_stage=args.stage,
+        cpu_model=args.cpu,
+        smp=args.smp,
+        drive_image=Path(args.drive_image) if args.drive_image else None,
+        screendump_path=Path(args.screendump) if args.screendump else None,
     )
     return 0 if result.is_success else 1
 
@@ -83,7 +97,104 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 
 def cmd_check_panic_path(args: argparse.Namespace) -> int:
-    return check_panic_path(timeout=args.timeout)
+    return check_panic_path(timeout=args.timeout, expected_stage=args.stage)
+
+
+def cmd_hardware_inspect(args: argparse.Namespace) -> int:
+    inventory = inspect_hardware()
+    compat = compatibility_profile(inventory)
+    result = {"inventory": inventory, "compatibility": compat}
+    if args.json:
+        import json
+
+        print(json.dumps(result, sort_keys=True))
+    else:
+        print(f"platform: {inventory['platform']}")
+        print(f"system: {inventory['system']} {inventory['release']}")
+        print(f"machine: {inventory['machine']}")
+        print(f"cpu_count: {inventory['cpu_count']}")
+        print(f"memory_bytes: {inventory['memory_bytes']}")
+        print(f"firmware: {inventory['firmware']}")
+        fw_uefi = inventory.get("firmware_uefi")
+        if isinstance(fw_uefi, dict):
+            print(f"secure_boot: {fw_uefi.get('secure_boot', 'unknown')}")
+        print(f"memory_sufficient_m1a: {compat['memory_sufficient_m1a']}")
+        print(f"compatibility: {compat['status']}")
+        if "malrynth_boot_compatibility" in compat:
+            print(f"malrynth_boot_compatibility: {compat['malrynth_boot_compatibility']}")
+            print(f"malrynth_native_driver_status: {compat['malrynth_native_driver_status']}")
+    return 0
+
+
+def cmd_usb_create(args: argparse.Namespace) -> int:
+    try:
+        cfg = MalrynthConfig()
+        esp_dir: Path | None = None
+        if args.esp_dir:
+            esp_dir = Path(args.esp_dir)
+        elif args.stage_esp:
+            esp_dir = cfg.esp_dir
+        plan = plan_usb_image(Path(args.image), args.mock_target, args.size_mib, esp_dir=esp_dir)
+        print(f"image: {plan.image}")
+        print(f"target: {plan.target}")
+        print(f"size_bytes: {plan.size_bytes}")
+        print(f"layout: {'gpt-fat32-esp' if plan.esp_dir else 'raw-mock'}")
+        if plan.esp_dir:
+            print(f"esp_dir: {plan.esp_dir}")
+        print("destructive: false")
+        if args.dry_run:
+            print("mode: dry-run")
+            return 0
+        sidecar = create_mock_image(plan)
+        print(f"created: {plan.image}")
+        print(f"mock_target_record: {sidecar}")
+        if plan.esp_dir:
+            print(f"manifest_record: {manifest_sidecar_path(plan.image)}")
+        return 0
+    except Exception as error:
+        print(format_fail(f"USB image operation refused: {error}"), file=sys.stderr)
+        return 1
+
+
+def cmd_usb_verify(args: argparse.Namespace) -> int:
+    try:
+        img = Path(args.image)
+        if args.standalone:
+            report = verify_bootable_disk_image(img)
+        else:
+            report = verify_mock_image(img)
+        print(f"verified: {report['image']}")
+        if "target" in report:
+            print(f"target: {report['target']}")
+        print(f"layout: {report['layout']}")
+        print(f"size_bytes: {report['size_bytes']}")
+        print(f"sha256: {report['sha256']}")
+        if "boot_abi_version" in report:
+            print(f"boot_abi_version: {report['boot_abi_version']}")
+        return 0
+    except Exception as error:
+        print(format_fail(f"USB image verification failed: {error}"), file=sys.stderr)
+        return 1
+
+
+def cmd_usb_gui(args: argparse.Namespace) -> int:
+    if args.self_test or args.headless_check:
+        try:
+            report = run_gui_self_test()
+            if args.json:
+                import json
+
+                print(json.dumps(report, sort_keys=True))
+            else:
+                print(f"usb_gui_self_test: {report['status']}")
+                if report.get("status") == "passed":
+                    print(f"verified_layout: {report['verified_layout']}")
+                    print(f"boot_abi_version: {report['boot_abi_version']}")
+            return 0
+        except Exception as error:
+            print(format_fail(f"USB GUI self-test failed: {error}"), file=sys.stderr)
+            return 1
+    return launch_usb_gui()
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -128,12 +239,20 @@ def cmd_test(args: argparse.Namespace) -> int:
         env=kernel_env,
     )
 
-    # 5. Lint Kernel (panic-test)
+    # 5. Lint Kernel (panic-test + fault-test)
     step(
         "lint (kernel, panic-test)",
         [
             "cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
             "--features", "panic-test", "--", "-D", "warnings",
+        ],
+        env=kernel_env,
+    )
+    step(
+        "lint (kernel, fault-test)",
+        [
+            "cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
+            "--features", "fault-test", "--", "-D", "warnings",
         ],
         env=kernel_env,
     )
@@ -201,6 +320,11 @@ def main(argv: list[str] | None = None) -> int:
     p_run = subparsers.add_parser("run", help="Boot Malrynth image under supervised QEMU")
     p_run.add_argument("--timeout", type=float, default=60.0, help="Boot timeout in seconds (default 60)")
     p_run.add_argument("--memory-mib", type=int, default=1024, help="Guest RAM in MiB")
+    p_run.add_argument("--stage", default=EXPECTED_BOOT_STAGE, help="Expected milestone stage (M0|M1A|M1B|M1C)")
+    p_run.add_argument("--cpu", default="qemu64", help="QEMU CPU model (default: qemu64)")
+    p_run.add_argument("--smp", type=int, default=1, help="Guest vCPU count (default: 1)")
+    p_run.add_argument("--drive-image", default=None, help="Boot a raw GPT/FAT32 disk image instead of esp/")
+    p_run.add_argument("--screendump", default=None, help="Capture framebuffer PPM screendump via QMP")
     p_run.add_argument("--interactive", action="store_true", help="Run QEMU interactively in console")
     p_run.add_argument("--quiet", action="store_true", help="Suppress serial output dump")
     p_run.set_defaults(func=cmd_run)
@@ -211,7 +335,44 @@ def main(argv: list[str] | None = None) -> int:
 
     p_panic = subparsers.add_parser("check-panic-path", help="Validate deliberate kernel panic diagnostics")
     p_panic.add_argument("--timeout", type=float, default=60.0, help="Panic boot timeout in seconds")
+    p_panic.add_argument("--stage", default=EXPECTED_BOOT_STAGE, help="Expected milestone stage (M0|M1A|M1B|M1C)")
     p_panic.set_defaults(func=cmd_check_panic_path)
+
+    p_hardware = subparsers.add_parser("hardware-inspect", help="Read-only host inventory and compatibility profile")
+    p_hardware.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    p_hardware.set_defaults(func=cmd_hardware_inspect)
+
+    p_usb = subparsers.add_parser("usb-create", help="Create a disposable mock USB image")
+    p_usb.add_argument("--image", required=True, help="New disposable image path")
+    p_usb.add_argument("--size-mib", type=int, default=64, help="Image size in MiB (default 64)")
+    p_usb.add_argument("--mock-target", required=True, help="Required mock:// target identifier")
+    p_usb.add_argument("--stage-esp", action="store_true", help="Format GPT/FAT32 ESP and stage built esp/ artifacts")
+    p_usb.add_argument("--esp-dir", default=None, help="Explicit ESP directory to stage into a GPT/FAT32 image")
+    p_usb.add_argument("--dry-run", action="store_true", help="Plan only, create no files")
+    p_usb.set_defaults(func=cmd_usb_create)
+
+    p_usb_verify = subparsers.add_parser("usb-verify", help="Verify a disposable mock USB image and sidecar")
+    p_usb_verify.add_argument("--image", required=True, help="Disposable mock image path")
+    p_usb_verify.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Verify a bootable GPT+FAT32 .img directly without requiring a .mock-target sidecar",
+    )
+    p_usb_verify.set_defaults(func=cmd_usb_verify)
+
+    p_usb_gui = subparsers.add_parser("usb-gui", help="Launch Malrynth USB Creator v2 GUI prototype")
+    p_usb_gui.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run automated widget-tree and controller self-test",
+    )
+    p_usb_gui.add_argument(
+        "--headless-check",
+        action="store_true",
+        help="Alias for --self-test (uses xvfb-run when DISPLAY is absent)",
+    )
+    p_usb_gui.add_argument("--json", action="store_true", help="Emit self-test report as JSON")
+    p_usb_gui.set_defaults(func=cmd_usb_gui)
 
     # pe-inspect
     p_pe_inspect = subparsers.add_parser("pe-inspect", help="Inspect structural PE/COFF header of a binary")

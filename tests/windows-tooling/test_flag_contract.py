@@ -22,7 +22,7 @@ _tools_dir = _repo_root / "tools" / "windows"
 if str(_tools_dir) not in sys.path:
     sys.path.insert(0, str(_tools_dir))
 
-from malrynth_tooling.config import MalrynthConfig
+from malrynth_tooling.config import EXPECTED_BOOT_STAGE, MalrynthConfig
 
 REMAP_PREFIX = "--remap-path-prefix="
 
@@ -125,6 +125,18 @@ class TestFlagContract(unittest.TestCase):
         self.assertFalse(
             any(token.startswith(REMAP_PREFIX) for token in contract_switches(full))
         )
+
+    def test_expected_boot_stage_matches_across_platform_definitions(self) -> None:
+        if not self.bash:
+            self.skipTest("bash is unavailable; cannot read the POSIX stage definition")
+        res = subprocess.run(
+            [self.bash, "-c", 'source tools/lib.sh; printf "%s" "${EXPECTED_BOOT_STAGE}"'],
+            cwd=_repo_root,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), EXPECTED_BOOT_STAGE)
 
 
 if __name__ == "__main__":

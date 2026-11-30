@@ -26,33 +26,59 @@ Linux is a development host, a compatibility target, and a source of architectur
 
 ---
 
-## Status: M0 complete
+## Status: M1A integrated on `main`; M1B + M1C candidate verified in QEMU on branch
 
-Malrynth currently boots and prints diagnostics. That is all, and the documentation is
-careful never to claim more.
+Malrynth's status is tracked explicitly by evidence boundary rather than merged into a single claim:
 
-```
+- **Integrated on `main`:** M0 UEFI boot handoff and M1A deterministic physical-memory ownership.
+- **Implemented on `feature/m1c-hardware-readiness` (PR #4, pending maintainer merge & [ADR-0007](docs/adr/ADR-0007-virtual-address-space-layout.md) sign-off):**
+  - Boot ABI v3 (`BOOT_ABI_VERSION = 3`, `EXPERIMENTAL` pre-M3) with checked `u32` wire enum codes and raw header validation prior to forming `&BootInfo`.
+  - Hardened `ET_EXEC` ELF64 loader (`malboot`) enforcing W^X segments, checked bounds/overlap arithmetic, `< 4 GiB` bootstrap placement, and executable file-backed entry points.
+  - M1B higher-half kernel transition (`0xFFFF_FFFF_8000_0000`), Malrynth-owned 4-level page tables, cross-alias physical-frame W^X enforcement, RAM-only direct map ([ADR-0006](docs/adr/ADR-0006-physical-direct-map-scope.md)), guarded kernel stacks, initial kernel heap (`alloc`), and explicit `WriteThrough` MMIO GOP diagnostic console.
+  - M1C descriptor tables (`GDT`, 64-bit `TSS` with guarded `IST1` double-fault stack, 256-gate `IDT`), live `#BP` (`int3` → `iretq`) register-preservation self-test, recursive-fault containment, and deterministic exception diagnostics.
+  - Read-only host hardware inspector and isolated `mock://` GPT/FAT32 boot-media generator/verifier.
+- **QEMU-verified:** Deterministic 3x boot gate emitting `MALRYNTH_M1A_MEMORY_OK`, `MALRYNTH_M1B_VMEM_OK`, `MALRYNTH_M1C_EXCEPTIONS_OK`, and `MALRYNTH_M0_BOOT_OK` in order; panic-backtrace path; 10-case live CPU/memory fault suite (including `#DF` on `IST1` without triple fault); graphical GOP framebuffer rendering; and cross-path build reproducibility.
+- **Windows CI evidence:** GitHub Actions `Windows native M0` workflow passed on this candidate (formatting, Clippy, Rust unit tests, PE/ELF verification, and Python tooling suite); interactive validation on a local physical Windows workstation remains separate.
+- **Physical hardware verification:** **Not yet performed** (explicitly pending first bare-metal bring-up on the secondary test PC).
+
+Sample serial boot output on this M1C candidate (`./tools/run-qemu`):
+
+```text
 MALRYNTH KERNEL
-version: 0.0.1-dev
+version: 0.0.1-dev (ABI-V3 RELEASE)
 arch: x86_64
-boot: UEFI
-
-memory map received (123 regions, 975 MiB usable)
+boot: UEFI (higher-half)
+cpu: AuthenticAMD QEMU Virtual CPU version 2.5+ (phys_bits=40, virt_bits=48, nx=true)
+M1A physical memory:
+  raw descriptors: 123 (complete)
+  canonical ranges: 43
+  metadata: 0x0000000000001000..0x0000000000011000 (16 frames, 62400 bytes bitmap payload)
+  frames: represented=250678 allocatable=249538 reserved=1140 allocated=0 free=249538
+  allocator self-check: 32 unique frames, accounting restored
+MALRYNTH_M1A_MEMORY_OK
+M1C: installing descriptor tables
+M1B virtual memory:
+  pml4=0x0000000000011000 segments=3 leaves=3049 max_phys_bits=40 wx=cross-alias-verified
+  controls: cr0.wp=1 efer.nxe=1 cr4.la57=0 kernel-direct-alias=absent
+  direct-map: base=0xffff800000000000 ranges=15 (RAM-only, ADR-0006)
+  guarded stack: 0xffffe00000004000..0xffffe00000014000 (guard=16 KiB)
+  kernel heap: 0xffffc00000001000..0xffffc00000101000 (1024 KiB, alloc + invariants ok)
+  frames after M1B+IST1 tables: free=249238 (allocated=300 for tables/stacks/heap)
+MALRYNTH_M1B_VMEM_OK
+M1C exception handling:
+  gdt=0xffffffff80021270 tss=0xffffffff800149cc idt=0xffffffff800212a0 (256 gates)
+  ist1 double-fault stack: 0xffffe00000018000..0xffffe0000001c000 (guarded)
+  self-test: #BP (int3 -> iretq) 15-GPR + RIP + RSP preservation verified
+MALRYNTH_M1C_EXCEPTIONS_OK
 framebuffer discovered (1280x800, stride 1280 px, BGRX8888, 0x0000000080000000)
+framebuffer diagnostics: active (1280x800, BGRX8888, phys 0x0000000080000000 -> mmio 0xffffe80000000000)
 boot services exited
+kernel image: virt 0xffffffff80000000..0xffffffff800222a0 (136 KiB), phys 0x0000000010000000 (240 KiB loaded)
 kernel entered successfully
-
 MALRYNTH_M0_BOOT_OK
 ```
 
-**Implemented:** a UEFI loader that validates and places an ELF64 kernel image, a versioned
-`#[repr(C)]` boot handoff ABI, `ExitBootServices`, memory-map normalisation, framebuffer and
-ACPI RSDP discovery, a kernel entry point with a 16550 UART console, and a deterministic
-QEMU boot test whose failure detection is itself verified.
-
-**Not implemented:** memory management, paging, interrupts, scheduling, user mode, processes,
-capabilities, IPC, drivers, filesystems, networking, graphics, and every application. See the
-[roadmap](docs/roadmap/README.md).
+**Not implemented:** external interrupt routing and local APIC/timers (M1D), ACPI MADT parsing (M1E), SMP bring-up and `MALRYNTH_M1_BOOT_OK` (M1F), scheduling, user mode, processes, capabilities, IPC, drivers, filesystems, networking, general graphics, and every application. See the [roadmap](docs/roadmap/README.md).
 
 ## Quick start
 

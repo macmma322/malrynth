@@ -2,8 +2,11 @@
 
 use super::{FrameRange, PAGE_SIZE, PhysicalAddress, PhysicalFrame};
 
-/// Maximum number of raw firmware regions accepted from the handoff.
-pub const MAX_RAW_REGIONS: usize = 260;
+/// Maximum number of raw regions accepted by [`canonicalize`]: up to
+/// [`malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS`] (`512`) firmware descriptors plus synthetic
+/// kernel reservations (`frame 0`, `BootInfo`, `regions_phys`, `KernelImage`, `Framebuffer`,
+/// and `AllocatorMetadata`).
+pub const MAX_RAW_REGIONS: usize = malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS + 8;
 
 /// Kernel-owned classification of physical memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -235,8 +238,27 @@ pub fn select_metadata_range(
     regions: &[CanonicalRegion],
     frames_required: u64,
 ) -> Result<FrameRange, MapError> {
+    select_metadata_range_below(regions, frames_required, u64::MAX)
+}
+
+/// Selects the lowest usable range large enough for bitmap metadata whose exclusive end frame
+/// lies at or below `max_end_frame` (used before `CR3` switches to guarantee metadata resides
+/// within the bootstrap identity map).
+pub fn select_metadata_range_below(
+    regions: &[CanonicalRegion],
+    frames_required: u64,
+    max_end_frame: u64,
+) -> Result<FrameRange, MapError> {
     for region in regions {
-        if region.kind == OwnershipKind::Usable && region.frames.len() >= frames_required {
+        if region.kind != OwnershipKind::Usable {
+            continue;
+        }
+        let capped_end = region.frames.end.number().min(max_end_frame);
+        if capped_end <= region.frames.start.number() {
+            continue;
+        }
+        let usable_below = capped_end - region.frames.start.number();
+        if usable_below >= frames_required {
             return FrameRange::new(
                 region.frames.start,
                 PhysicalFrame::from_number(region.frames.start.number() + frames_required),
@@ -250,7 +272,9 @@ pub fn select_metadata_range(
 /// Physical-frame accounting for allocator-controlled RAM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Accounting {
-    /// Frames represented from zero through the highest described frame.
+    /// Total RAM-classified frames represented across `Usable`, `AcpiReclaimable`, `UefiRuntime`,
+    /// `BootInfo`, `KernelImage`, and `AllocatorMetadata` (excluding unmapped holes, `Reserved`,
+    /// and MMIO `Framebuffer` apertures).
     pub total_represented: u64,
     /// Frames the allocator owns, whether free or allocated.
     pub allocatable: u64,
@@ -339,8 +363,38 @@ impl<'a> BitmapAllocator<'a> {
         })
     }
 
+    /// Reconstructs an initialized allocator over relocated bitmap slices (used across `CR3`
+    /// transition into the RAM-only direct map).
+    pub fn from_existing(
+        regions: &'a [CanonicalRegion],
+        available: &'a mut [u64],
+        allocated: &'a mut [u64],
+        accounting: Accounting,
+    ) -> Result<Self, MapError> {
+        let words_u64 = accounting.allocatable.div_ceil(64);
+        let words = usize::try_from(words_u64).map_err(|_| MapError::BitmapCapacity)?;
+        if available.len() < words || allocated.len() < words {
+            return Err(MapError::BitmapCapacity);
+        }
+        Ok(Self {
+            regions,
+            available: &mut available[..words],
+            allocated: &mut allocated[..words],
+            managed_frames: accounting.allocatable,
+            accounting,
+        })
+    }
+
     /// Allocates the lowest-numbered free frame.
     pub fn allocate(&mut self) -> Option<PhysicalFrame> {
+        self.allocate_below(u64::MAX)
+    }
+
+    /// Allocates the lowest-numbered free frame strictly below `max_end_frame` (`frame < max_end_frame`).
+    ///
+    /// Used during pre-`CR3` page-table construction so `IdentityTableMemory` never touches a
+    /// physical frame outside the bootstrap identity-mapped window.
+    pub fn allocate_below(&mut self, max_end_frame: u64) -> Option<PhysicalFrame> {
         for (word_index, (&available, allocated)) in self
             .available
             .iter()
@@ -356,10 +410,16 @@ impl<'a> BitmapAllocator<'a> {
             if ordinal >= self.managed_frames {
                 return None;
             }
+            let frame = Self::ordinal_to_frame_in(self.regions, ordinal)?;
+            if frame.number() >= max_end_frame {
+                // Ordinals are monotonically ordered by physical frame number, so no later
+                // free ordinal can lie below `max_end_frame`.
+                return None;
+            }
             *allocated |= 1u64 << bit;
             self.accounting.allocated += 1;
             self.accounting.free -= 1;
-            return self.ordinal_to_frame(ordinal);
+            return Some(frame);
         }
         None
     }
@@ -397,9 +457,8 @@ impl<'a> BitmapAllocator<'a> {
         self.frame_to_ordinal(frame).is_none()
     }
 
-    fn ordinal_to_frame(&self, mut ordinal: u64) -> Option<PhysicalFrame> {
-        for region in self
-            .regions
+    fn ordinal_to_frame_in(regions: &[CanonicalRegion], mut ordinal: u64) -> Option<PhysicalFrame> {
+        for region in regions
             .iter()
             .filter(|region| region.kind == OwnershipKind::Usable)
         {
@@ -781,6 +840,61 @@ mod tests {
             Some(PhysicalFrame::from_number((1 << 28) + 1))
         );
         assert!(allocator.allocate().is_none());
+    }
+
+    #[test]
+    fn bounded_below_4gib_metadata_and_allocation_refuse_high_frames() {
+        let limit_4g = 0x1_0000_0000 / PAGE_SIZE;
+        let regions = [
+            CanonicalRegion {
+                frames: FrameRange::new(
+                    PhysicalFrame::from_number(2),
+                    PhysicalFrame::from_number(4),
+                )
+                .unwrap(),
+                kind: OwnershipKind::Usable,
+            },
+            CanonicalRegion {
+                frames: FrameRange::new(
+                    PhysicalFrame::from_number(limit_4g),
+                    PhysicalFrame::from_number(limit_4g + 16),
+                )
+                .unwrap(),
+                kind: OwnershipKind::Usable,
+            },
+        ];
+        // Requesting 4 metadata frames below 4 GiB must fail when only 2 low frames exist,
+        // even though 16 frames exist at >= 4 GiB!
+        assert_eq!(
+            select_metadata_range_below(&regions, 4, limit_4g),
+            Err(MapError::NoMetadataRange)
+        );
+        assert_eq!(
+            select_metadata_range_below(&regions, 2, limit_4g),
+            Ok(
+                FrameRange::new(PhysicalFrame::from_number(2), PhysicalFrame::from_number(4))
+                    .unwrap()
+            )
+        );
+
+        let mut available = [0u64; 1];
+        let mut allocated = [0u64; 1];
+        let mut allocator = BitmapAllocator::new(&regions, &mut available, &mut allocated).unwrap();
+        assert_eq!(
+            allocator.allocate_below(limit_4g),
+            Some(PhysicalFrame::from_number(2))
+        );
+        assert_eq!(
+            allocator.allocate_below(limit_4g),
+            Some(PhysicalFrame::from_number(3))
+        );
+        // Next free frame is at `limit_4g` (`>= 4 GiB`), so `allocate_below` returns `None`,
+        // whereas post-CR3 `allocate()` succeeds!
+        assert_eq!(allocator.allocate_below(limit_4g), None);
+        assert_eq!(
+            allocator.allocate(),
+            Some(PhysicalFrame::from_number(limit_4g))
+        );
     }
 
     #[test]

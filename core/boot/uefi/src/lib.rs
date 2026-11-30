@@ -1,4 +1,8 @@
 #![no_std]
+#![forbid(unsafe_op_in_unsafe_fn)]
+
+/// Pure ELF64 parsing and load-plan validation, host-testable without UEFI.
+pub mod elf;
 
 use malrynth_abi::{MemoryKind, MemoryRegion};
 
@@ -67,10 +71,30 @@ pub fn normalise_memory_regions(
     let mut count = 0usize;
     let mut usable_bytes = 0u64;
 
+    let mut push_region =
+        |start_phys: u64, len: u64, kind: MemoryKind| -> Result<(), MemoryMapError> {
+            if len == 0 {
+                return Ok(());
+            }
+            if count == out.len() {
+                return Err(MemoryMapError::TooManyRegions);
+            }
+            if kind == MemoryKind::Usable {
+                usable_bytes = usable_bytes
+                    .checked_add(len)
+                    .ok_or(MemoryMapError::UsableBytesOverflow)?;
+            }
+            out[count] = MemoryRegion {
+                start_phys,
+                len,
+                kind: kind.into(),
+                _reserved: 0,
+            };
+            count += 1;
+            Ok(())
+        };
+
     for descriptor in regions {
-        if count == out.len() {
-            return Err(MemoryMapError::TooManyRegions);
-        }
         let len = descriptor
             .page_count
             .checked_mul(PAGE_SIZE)
@@ -79,23 +103,31 @@ pub fn normalise_memory_regions(
             .start_phys
             .checked_add(len)
             .ok_or(MemoryMapError::RegionEndOverflow)?;
-        let kind = if descriptor.start_phys < kernel_end && end > kernel_start {
-            MemoryKind::KernelImage
+
+        if kernel_start < kernel_end && descriptor.start_phys < kernel_end && end > kernel_start {
+            // Split coalesced UEFI descriptors (e.g. adjacent LOADER_DATA / LOADER_CODE spans)
+            // cleanly around `[kernel_start, kernel_end)` so adjacent `BootInfo` allocations are
+            // never misclassified as `MemoryKind::KernelImage`.
+            if descriptor.start_phys < kernel_start {
+                push_region(
+                    descriptor.start_phys,
+                    kernel_start - descriptor.start_phys,
+                    descriptor.kind,
+                )?;
+            }
+            let overlap_start = descriptor.start_phys.max(kernel_start);
+            let overlap_end = end.min(kernel_end);
+            push_region(
+                overlap_start,
+                overlap_end - overlap_start,
+                MemoryKind::KernelImage,
+            )?;
+            if end > kernel_end {
+                push_region(kernel_end, end - kernel_end, descriptor.kind)?;
+            }
         } else {
-            descriptor.kind
-        };
-        if kind == MemoryKind::Usable {
-            usable_bytes = usable_bytes
-                .checked_add(len)
-                .ok_or(MemoryMapError::UsableBytesOverflow)?;
+            push_region(descriptor.start_phys, len, descriptor.kind)?;
         }
-        out[count] = MemoryRegion {
-            start_phys: descriptor.start_phys,
-            len,
-            kind,
-            _reserved: 0,
-        };
-        count += 1;
     }
     Ok((count, usable_bytes))
 }
@@ -107,7 +139,7 @@ mod tests {
     const EMPTY: MemoryRegion = MemoryRegion {
         start_phys: 0,
         len: 0,
-        kind: MemoryKind::Reserved,
+        kind: MemoryKind::Reserved as u32,
         _reserved: 0,
     };
 
@@ -215,5 +247,34 @@ mod tests {
             ),
             Err(MemoryMapError::RegionEndOverflow)
         );
+    }
+
+    #[test]
+    fn splits_coalesced_loader_descriptor_without_swallowing_adjacent_boot_info() {
+        let mut output = [EMPTY; 8];
+        // Simulate UEFI merging `[0x0FFF_F000, 0x1004_1000)` into one LOADER_DATA descriptor
+        // when `BootInfo` sits right below or above the kernel `[0x1000_0000, 0x1004_0000)`.
+        let (count, usable) = normalise_memory_regions(
+            [RawMemoryRegion {
+                start_phys: 0x0FFF_F000,
+                page_count: 66,
+                kind: MemoryKind::BootInfo,
+            }],
+            &mut output,
+            0x1000_0000,
+            0x1004_0000,
+        )
+        .unwrap();
+        assert_eq!(usable, 0);
+        assert_eq!(count, 3);
+        assert_eq!(output[0].start_phys, 0x0FFF_F000);
+        assert_eq!(output[0].len, 0x1000);
+        assert_eq!(output[0].kind, u32::from(MemoryKind::BootInfo));
+        assert_eq!(output[1].start_phys, 0x1000_0000);
+        assert_eq!(output[1].len, 0x4_0000);
+        assert_eq!(output[1].kind, u32::from(MemoryKind::KernelImage));
+        assert_eq!(output[2].start_phys, 0x1004_0000);
+        assert_eq!(output[2].len, 0x1000);
+        assert_eq!(output[2].kind, u32::from(MemoryKind::BootInfo));
     }
 }

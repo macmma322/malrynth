@@ -1,7 +1,10 @@
-//! Checked physical address and frame types.
+//! Checked physical and virtual address, frame, and page types.
 
-/// Hardware page size used by M1A.
+/// Hardware 4 KiB base page size used by M1.
 pub const PAGE_SIZE: u64 = 4096;
+
+/// Hardware 2 MiB large page size.
+pub const LARGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 
 /// A physical byte address.
 #[repr(transparent)]
@@ -49,6 +52,124 @@ impl PhysicalAddress {
             Some(value) => Some(Self(value & !(alignment - 1))),
             None => None,
         }
+    }
+}
+
+/// A canonical 48-bit x86-64 virtual byte address.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct VirtualAddress(u64);
+
+impl VirtualAddress {
+    /// Constructs a virtual address if it is 48-bit canonical.
+    #[must_use]
+    pub const fn new(value: u64) -> Option<Self> {
+        if Self::is_canonical_raw(value) {
+            Some(Self(value))
+        } else {
+            None
+        }
+    }
+
+    /// Constructs a virtual address by sign-extending bit 47.
+    #[must_use]
+    pub const fn new_truncate(value: u64) -> Self {
+        let shifted = ((value << 16) as i64) >> 16;
+        Self(shifted as u64)
+    }
+
+    /// Returns whether `value` satisfies x86-64 48-bit canonical sign extension.
+    #[must_use]
+    pub const fn is_canonical_raw(value: u64) -> bool {
+        let top = value >> 47;
+        top == 0 || top == 0x1_FFFF
+    }
+
+    /// Returns the raw virtual address.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Returns whether this address lies in the kernel higher half.
+    #[must_use]
+    pub const fn is_higher_half(self) -> bool {
+        (self.0 >> 47) == 0x1_FFFF
+    }
+
+    /// Adds a byte count without wrapping or leaving canonical space.
+    #[must_use]
+    pub const fn checked_add(self, bytes: u64) -> Option<Self> {
+        let Some(next) = self.0.checked_add(bytes) else {
+            return None;
+        };
+        let candidate = Self::new(next);
+        if let Some(addr) = candidate {
+            // Prevent silently crossing from lower half across the non-canonical hole.
+            if self.is_higher_half() == addr.is_higher_half() {
+                return Some(addr);
+            }
+        }
+        None
+    }
+
+    /// Aligns down to `alignment`, which must be a power of two.
+    #[must_use]
+    pub const fn align_down(self, alignment: u64) -> Option<Self> {
+        if !alignment.is_power_of_two() {
+            return None;
+        }
+        Self::new(self.0 & !(alignment - 1))
+    }
+
+    /// Aligns up to `alignment` without wrapping or crossing the canonical boundary.
+    #[must_use]
+    pub const fn checked_align_up(self, alignment: u64) -> Option<Self> {
+        if !alignment.is_power_of_two() {
+            return None;
+        }
+        let Some(added) = self.0.checked_add(alignment - 1) else {
+            return None;
+        };
+        let aligned = added & !(alignment - 1);
+        let Some(addr) = Self::new(aligned) else {
+            return None;
+        };
+        if self.is_higher_half() == addr.is_higher_half() {
+            Some(addr)
+        } else {
+            None
+        }
+    }
+
+    /// PML4 table index (bits 39..48).
+    #[must_use]
+    pub const fn pml4_index(self) -> usize {
+        ((self.0 >> 39) & 0x1FF) as usize
+    }
+
+    /// PDPT table index (bits 30..39).
+    #[must_use]
+    pub const fn pdpt_index(self) -> usize {
+        ((self.0 >> 30) & 0x1FF) as usize
+    }
+
+    /// PD table index (bits 21..30).
+    #[must_use]
+    pub const fn pd_index(self) -> usize {
+        ((self.0 >> 21) & 0x1FF) as usize
+    }
+
+    /// PT table index (bits 12..21).
+    #[must_use]
+    pub const fn pt_index(self) -> usize {
+        ((self.0 >> 12) & 0x1FF) as usize
+    }
+
+    /// Page byte offset (bits 0..12).
+    #[must_use]
+    pub const fn page_offset(self) -> usize {
+        (self.0 & 0xFFF) as usize
     }
 }
 
