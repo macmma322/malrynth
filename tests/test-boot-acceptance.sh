@@ -41,7 +41,7 @@ assert_eq \
     "ok" \
     "complete M1C sequence"
 assert_eq \
-    "$(classify_boot_serial M1D_LOCAL $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M1D_LOCAL_TIMER_OK\nMALRYNTH_M1E_MADT_OK\nMALRYNTH_M0_BOOT_OK\n')" \
+    "$(classify_boot_serial M1D_LOCAL $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M1D_LOCAL_TIMER_OK\nMALRYNTH_M1D_IOAPIC_OK\nMALRYNTH_M1E_MADT_OK\nMALRYNTH_M0_BOOT_OK\n')" \
     "ok" \
     "complete M1D_LOCAL sequence"
 assert_eq \
@@ -232,3 +232,4 @@ PY
 fi
 
 echo "stage-aware boot acceptance regressions passed"
+
