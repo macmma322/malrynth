@@ -37,7 +37,7 @@ M1D-local and M1E continuation, host tooling, and first physical boot readiness 
   `cargo test --offline --manifest-path tools/elf-fuzz/Cargo.toml`, `./tools/fuzz-elf --iterations
   2000000 --json`, GUI self-test, GPT/FAT32 image verification, generated-media QEMU boot,
   `scan-secrets --worktree`, and replacement GitHub CI runs for `2468c53` — all completed checks
-  passed. The `562467a` replacement CI runs were still in progress at this checkpoint.
+  passed. Replacement CI runs for `562467a` also passed (`46407840883`, `46407840937`).
 - **Active task claims:** existing `phase-cfg-host-tooling` and `phase-de-m1d-apic-time-acpi` claims
   remain recorded with their original owners because no active process was found to justify recovery.
 - **Next exact action:** wait for the `562467a` CI runs, then keep M1D I/O APIC routing blocked behind
