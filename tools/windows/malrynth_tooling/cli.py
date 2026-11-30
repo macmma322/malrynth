@@ -15,6 +15,7 @@ from .hardware import compatibility_profile, inspect_hardware
 from .pe_diff import diff_pe
 from .pe_inspect import format_pe_report, inspect_pe
 from .panic import check_panic_path
+from .m1d import check_m1d
 from .runner import run_qemu_boot
 from .usb import create_mock_image, plan_usb_image, verify_mock_image
 from .util import format_fail, format_info, format_ok, format_warn
@@ -91,6 +92,11 @@ def cmd_verify(args: argparse.Namespace) -> int:
 
 def cmd_check_panic_path(args: argparse.Namespace) -> int:
     return check_panic_path(timeout=args.timeout, expected_stage=args.stage)
+
+
+def cmd_m1d_check(args: argparse.Namespace) -> int:
+    print(format_info("M1D local APIC, timer, and MADT matrix"))
+    return check_m1d(timeout=args.timeout)
 
 
 def cmd_hardware_inspect(args: argparse.Namespace) -> int:
@@ -293,6 +299,13 @@ def main(argv: list[str] | None = None) -> int:
     p_panic.add_argument("--timeout", type=float, default=60.0, help="Panic boot timeout in seconds")
     p_panic.add_argument("--stage", default=EXPECTED_BOOT_STAGE, help="Expected milestone stage (M0|M1A|M1B|M1C)")
     p_panic.set_defaults(func=cmd_check_panic_path)
+
+    p_m1d = subparsers.add_parser(
+        "m1d-check",
+        help="Validate native M1D local-APIC/timer/MADT invariants on supported and unsupported CPUs",
+    )
+    p_m1d.add_argument("--timeout", type=float, default=45.0, help="Timeout per QEMU matrix case")
+    p_m1d.set_defaults(func=cmd_m1d_check)
 
     p_hardware = subparsers.add_parser("hardware-inspect", help="Read-only host inventory and compatibility profile")
     p_hardware.add_argument("--json", action="store_true", help="Emit machine-readable JSON")

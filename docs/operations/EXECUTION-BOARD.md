@@ -5,6 +5,18 @@ M1D-local and M1E continuation, host tooling, and first physical boot readiness 
 
 ## Latest verified checkpoint
 
+- Native Windows continuation evidence was collected on 2026-11-30 in `D:\Malrynth-M1D`.
+  The doctor passed with Windows 11 Pro 26H2, QEMU 11.1.0, compatible OVMF, Rust 1.97.1,
+  both required targets, and 24 logical CPUs. The native tooling suite ran 80 tests, the
+  full `python tools/windows/malrynth.py test --boots 3` gate passed, and the new
+  `m1d-check` matrix passed qemu64 and Haswell invariant checks. On this QEMU/OVMF build,
+  `qemu64,-apic` stopped before guest serial initialization, so the Windows result does not
+  claim a kernel-level `CpuLacksLocalApic` diagnostic.
+- A stable M1C physical-boot package was generated outside the repository at
+  `D:\Malrynth-physical-boot-2026-11-30` from `feature/m1c-hardware-readiness@562467a`.
+  Its GPT/FAT32 image passed standalone verification and booted from the generated image
+  under Windows QEMU. Physical hardware compatibility remains unverified.
+
 - CI repair commit `2468c53` corrected `tools/check-fault-path` from index mode `100644` to
   `100755` and added a bounded committed-entrypoint mode regression. Both GitHub Actions workflows
   passed for that push (`46380578582`, `46380578673`).

@@ -13,6 +13,17 @@ python tools/windows/malrynth.py build
 python tools/windows/malrynth.py test --boots 3
 ```
 
+The M1D continuation has a separate native matrix gate:
+
+```powershell
+python tools/windows/malrynth.py m1d-check
+```
+
+It boots qemu64 and Haswell with the M1D-local stage, validates calibrated timer and live
+MADT markers, checks IRQ delivery, register preservation, EOI acknowledgement and positive
+monotonic time, then verifies that `qemu64,-apic` fails closed without a panic. The gate does
+not claim I/O APIC routing or physical hardware compatibility.
+
 The repository and build outputs remain path-independent: a particular drive letter, user
 profile, worktree name, Cargo home, or rustup home is never part of the compiler/linker
 contract. QEMU and a matching OVMF code/variables pair are required for boot validation;
