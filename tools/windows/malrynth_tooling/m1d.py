@@ -14,7 +14,8 @@ from .runner import run_qemu_boot
 M1D_STAGE = "M1D_LOCAL"
 _CLOCK_RE = re.compile(
     r"clock: source=(?P<source>[a-z0-9-]+) tsc_hz=Some\((?P<tsc>\d+)\) "
-    r"lapic_timer_hz=Some\((?P<lapic>\d+)\)"
+    r"lapic_timer_hz=Some\((?P<lapic>\d+)\) invariant_tsc=(?P<invariant>true|false) "
+    r"spread_ppm=(?P<spread>\d+)"
 )
 _TIMER_RE = re.compile(
     r"timer validation: delivered_irqs=(?P<irqs>\d+) "
@@ -52,10 +53,33 @@ def evaluate_m1d_output(output: str) -> M1DOutputCheck:
     def require(condition: bool, success: str, failure: str) -> None:
         (checks if condition else failures).append(success if condition else failure)
 
-    require(M1D_LOCAL_OK_MARKER in clean, "local timer marker", "missing local timer marker")
-    require(M1E_MADT_OK_MARKER in clean, "MADT marker", "missing MADT marker")
-    require(BOOT_OK_MARKER in clean, "boot marker", "missing boot marker")
-    require("MALRYNTH_M1_BOOT_OK" not in clean, "final M1 marker deferred", "premature final M1 marker")
+    lines = [line.strip() for line in clean.splitlines() if line.strip()]
+
+    def exact_marker(marker: str, label: str) -> int | None:
+        indices = [index for index, line in enumerate(lines) if line == marker]
+        malformed = any(marker in line and line != marker for line in lines)
+        require(not malformed, f"{label} marker syntax", f"malformed {label} marker")
+        require(len(indices) == 1, f"single {label} marker", f"missing or duplicate {label} marker")
+        return indices[0] if len(indices) == 1 else None
+
+    local_index = exact_marker(M1D_LOCAL_OK_MARKER, "local timer")
+    madt_index = exact_marker(M1E_MADT_OK_MARKER, "MADT")
+    boot_index = exact_marker(BOOT_OK_MARKER, "boot")
+    require(
+        local_index is not None and madt_index is not None and local_index < madt_index,
+        "MADT follows local timer",
+        "MADT marker is out of order",
+    )
+    require(
+        madt_index is not None
+        and madt_index > 0
+        and lines[madt_index - 1].startswith("rsdp=")
+        and any(line == "M1E ACPI MADT topology (validated, read-only firmware mapping):" for line in lines[:madt_index]),
+        "validated MADT summary precedes marker",
+        "MADT marker lacks validated topology summary",
+    )
+    require(boot_index is not None and (madt_index is None or madt_index < boot_index), "boot follows MADT", "boot marker is out of order")
+    require("MALRYNTH_M1_BOOT_OK" not in lines, "final M1 marker deferred", "premature final M1 marker")
     require("gpr15_irq_preserved=true" in clean, "GPR preservation", "missing GPR preservation proof")
     require("eoi_isr_clear=true" in clean, "EOI acknowledgement", "missing EOI acknowledgement proof")
 
@@ -64,8 +88,18 @@ def evaluate_m1d_output(output: str) -> M1DOutputCheck:
     if clock is not None:
         tsc_hz = int(clock.group("tsc"))
         lapic_hz = int(clock.group("lapic"))
+        invariant_tsc = clock.group("invariant") == "true"
+        spread_ppm = int(clock.group("spread"))
         require(tsc_hz >= 10_000_000, "TSC frequency plausible", f"implausible TSC frequency {tsc_hz}")
         require(lapic_hz >= 500_000, "LAPIC frequency plausible", f"implausible LAPIC frequency {lapic_hz}")
+        if invariant_tsc:
+            checks.append("invariant TSC reported")
+        else:
+            require(
+                clock.group("source") == "pit-ch2-1193182hz" and spread_ppm >= 0,
+                "bounded PIT calibration fallback",
+                "non-invariant TSC lacks the bounded PIT calibration contract",
+            )
 
     timer = _TIMER_RE.search(clean)
     require(timer is not None, "timer validation fields", "missing timer validation fields")
@@ -113,12 +147,11 @@ def _check_no_apic_case(cfg: MalrynthConfig, timeout: float) -> tuple[bool, str]
     passed = result.status == "fail-marker" and refused and no_panic and no_success
     if passed:
         return True, "qemu64,-apic refused cleanly with CpuLacksLocalApic"
-    # QEMU 11.1 with OVMF can stop before the guest serial device is initialized when
-    # the virtual Local APIC is removed. An empty serial transcript and a supervised
-    # timeout still prove that the configured negative case did not reach a success or
-    # panic marker, but they do not prove a kernel-level refusal reason.
+    diagnostic = getattr(result, "stderr_output", "").strip()
+    if result.status in {"process-exited", "timeout"} and diagnostic and "apic" in diagnostic.lower():
+        return True, "qemu64,-apic refused before guest serial initialization with emulator diagnostic evidence"
     if result.status == "timeout" and not clean:
-        return True, "qemu64,-apic stopped before guest serial initialization (no success or panic marker)"
+        return False, "qemu64,-apic inconclusive before guest serial initialization"
     return False, f"qemu64,-apic refusal incomplete (status={result.status}, panic={not no_panic}, success={not no_success})"
 
 

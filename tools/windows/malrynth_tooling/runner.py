@@ -21,6 +21,7 @@ from .config import (
     stage_required_markers,
 )
 from .discovery import find_ovmf, find_qemu
+from .locking import shared_build_lock
 from .util import format_fail, format_info, format_ok, strip_ansi
 
 _FAIL_LINE_RE = re.compile(r"^MALRYNTH_[A-Z0-9_]+_FAIL$")
@@ -36,6 +37,8 @@ class BootRunnerResult:
         duration_seconds: float,
         run_directory: Path,
         expected_stage: str = EXPECTED_BOOT_STAGE,
+        stderr_output: str = "",
+        process_exit_code: int | None = None,
     ) -> None:
         self.status = status
         self.serial_log_path = serial_log_path
@@ -43,6 +46,8 @@ class BootRunnerResult:
         self.duration_seconds = duration_seconds
         self.run_directory = run_directory
         self.expected_stage = expected_stage
+        self.stderr_output = stderr_output
+        self.process_exit_code = process_exit_code
 
     @property
     def is_success(self) -> bool:
@@ -162,6 +167,40 @@ def _capture_qmp_screendump(qmp_addr: tuple[str, int], out_path: Path) -> None:
 
 
 def run_qemu_boot(
+    repo_root: Path | None = None,
+    timeout: float = 60.0,
+    interactive: bool = False,
+    quiet: bool = False,
+    custom_command: list[str] | None = None,
+    serial_log_override: Path | None = None,
+    temp_root: Path | None = None,
+    retain_run_dir: bool = False,
+    esp_dir_override: Path | None = None,
+    memory_mib: int = 1024,
+    expected_stage: str = EXPECTED_BOOT_STAGE,
+    cpu_model: str = "qemu64",
+    smp: int = 1,
+    drive_image: Path | None = None,
+    screendump_path: Path | None = None,
+) -> BootRunnerResult:
+    """Run QEMU, locking a checkout's shared ESP while it is active."""
+    cfg = MalrynthConfig(repo_root)
+    needs_lock = custom_command is None and drive_image is None and esp_dir_override is None
+    if needs_lock:
+        with shared_build_lock(cfg.root):
+            return _run_qemu_boot(
+                cfg.root, timeout, interactive, quiet, custom_command, serial_log_override,
+                temp_root, retain_run_dir, esp_dir_override, memory_mib, expected_stage,
+                cpu_model, smp, drive_image, screendump_path
+            )
+    return _run_qemu_boot(
+        cfg.root, timeout, interactive, quiet, custom_command, serial_log_override,
+        temp_root, retain_run_dir, esp_dir_override, memory_mib, expected_stage,
+        cpu_model, smp, drive_image, screendump_path
+    )
+
+
+def _run_qemu_boot(
     repo_root: Path | None = None,
     timeout: float = 60.0,
     interactive: bool = False,
@@ -301,6 +340,12 @@ def run_qemu_boot(
             _terminate_process_tree(proc)
 
         duration = time.monotonic() - start_time
+        process_exit_code = proc.poll()
+        stderr_output = (
+            stderr_log.read_text(encoding="utf-8", errors="replace")
+            if stderr_log.is_file()
+            else ""
+        )
         raw_output = (
             serial_log.read_text(encoding="utf-8", errors="replace")
             if serial_log.is_file()
@@ -348,7 +393,14 @@ def run_qemu_boot(
         else:
             print(format_fail(f"timed out after {timeout}s waiting for {req_desc}"), file=sys.stderr)
         return BootRunnerResult(
-            result_status, serial_log, cleaned, duration, run_directory, expected_stage
+            result_status,
+            serial_log,
+            cleaned,
+            duration,
+            run_directory,
+            expected_stage,
+            stderr_output,
+            process_exit_code,
         )
     finally:
         if not retain_run_dir:
