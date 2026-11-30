@@ -22,6 +22,7 @@ MALRYNTH_M1D_LOCAL_TIMER_OK
   timer validation: delivered_irqs=8 gpr15_irq_preserved=true eoi_isr_clear=true measured_ns=Some(100000000) nominal_ns=100000000
 M1E ACPI MADT topology (validated, read-only firmware mapping):
   rsdp=0x000000003f77e014 lapic=0x00000000fee00000 legacy_pic=true local_apics=1 io_apics=1 source_overrides=5 local_nmis=1 skipped_unknown=0
+MALRYNTH_M1D_IOAPIC_OK
 MALRYNTH_M1E_MADT_OK
 MALRYNTH_M0_BOOT_OK
 """
