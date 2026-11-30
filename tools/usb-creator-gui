@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Launches the cross-platform Malrynth USB Creator v2 GUI (or `--self-test` / `--headless-check`).
+
+set -Eeuo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+exec python3 "${ROOT}/tools/windows/malrynth.py" usb-gui "$@"
