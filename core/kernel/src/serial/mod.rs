@@ -143,14 +143,17 @@ pub unsafe fn init() {
     COM1.init();
 }
 
-/// Writes formatted output to COM1. Used by the [`print!`] macro; not called directly.
+/// Writes formatted output to COM1 with maskable interrupts temporarily disabled (`IF == 0`
+/// restored on exit) so external interrupt handlers cannot interleave UART register writes.
 ///
 /// # Safety
 ///
-/// Must only be reached while hardware port access is single-CPU or serialized.
+/// Must only be reached while hardware port access is single-CPU (or spinlock-serialized in M1F).
 pub unsafe fn _print(args: fmt::Arguments<'_>) {
-    let mut writer = SerialFmtWriter(COM1);
-    let _ = writer.write_fmt(args);
+    crate::arch::x86_64::without_interrupts(|| {
+        let mut writer = SerialFmtWriter(COM1);
+        let _ = writer.write_fmt(args);
+    });
 }
 
 /// Writes formatted output to the kernel serial console, without a trailing newline.

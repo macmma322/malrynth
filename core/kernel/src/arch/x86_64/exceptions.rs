@@ -25,7 +25,8 @@ use malrynth_kernel::memory::{
 const BOOT_FAIL_MARKER: &str = "MALRYNTH_M0_BOOT_FAIL";
 const MAX_EXCEPTION_BACKTRACE_FRAMES: usize = 16;
 const MAX_FRAME_GAP: u64 = 64 * 1024;
-const UNEXPECTED_VECTOR_SENTINEL: u64 = 0xFF;
+const EXTERNAL_IRQ_VECTOR_COUNT: usize = IDT_ENTRY_COUNT - 32;
+const IRQ_STUB_STRIDE: u64 = 16;
 
 const BP_REG_BASE: u64 = 0xA11C_E000_0000_0000;
 
@@ -140,12 +141,26 @@ malrynth_exc_stub_\vec:
     MALRYNTH_EXC_ERR   30
     MALRYNTH_EXC_NOERR 31
 
-    .global malrynth_exc_stub_unexpected
+    .altmacro
+    .macro MALRYNTH_IRQ_STUB vec
     .balign 16
-malrynth_exc_stub_unexpected:
     push 0
-    push 0xFF
+    push \vec
     jmp .Lmalrynth_exc_common
+    .endm
+
+    .global malrynth_irq_stubs_base
+    .balign 16
+malrynth_irq_stubs_base:
+    .set .Lmalrynth_irq_vec, 32
+    .rept 224
+        MALRYNTH_IRQ_STUB %.Lmalrynth_irq_vec
+        .set .Lmalrynth_irq_vec, .Lmalrynth_irq_vec + 1
+    .endr
+    .balign 16
+    .global malrynth_irq_stubs_end
+malrynth_irq_stubs_end:
+    .noaltmacro
 
     .balign 16
 .Lmalrynth_exc_common:
@@ -288,7 +303,8 @@ unsafe extern "C" {
     fn malrynth_exc_stub_29();
     fn malrynth_exc_stub_30();
     fn malrynth_exc_stub_31();
-    fn malrynth_exc_stub_unexpected();
+    static malrynth_irq_stubs_base: u8;
+    static malrynth_irq_stubs_end: u8;
     fn malrynth_bp_selftest_trampoline(out: *mut BpSelfTestResult);
 }
 
@@ -425,14 +441,19 @@ pub unsafe fn initialize_and_verify(
                 }
                 idt.entries[vec] = gate;
             }
-            let unexpected_addr = malrynth_exc_stub_unexpected as *const () as usize as u64;
-            let Some(unexpected_gate) =
-                IdtEntry::interrupt_gate(unexpected_addr, KERNEL_CODE_SELECTOR, 0)
-            else {
+            let irq_base = (&raw const malrynth_irq_stubs_base) as u64;
+            let irq_end = (&raw const malrynth_irq_stubs_end) as u64;
+            if irq_end.saturating_sub(irq_base)
+                != (EXTERNAL_IRQ_VECTOR_COUNT as u64) * IRQ_STUB_STRIDE
+            {
                 return Err(ExceptionInitError::InvalidIdtGate);
-            };
-            for slot in &mut idt.entries[32..IDT_ENTRY_COUNT] {
-                *slot = unexpected_gate;
+            }
+            for idx in 0..EXTERNAL_IRQ_VECTOR_COUNT {
+                let handler = irq_base + (idx as u64) * IRQ_STUB_STRIDE;
+                let Some(gate) = IdtEntry::interrupt_gate(handler, KERNEL_CODE_SELECTOR, 0) else {
+                    return Err(ExceptionInitError::InvalidIdtGate);
+                };
+                idt.entries[32 + idx] = gate;
             }
             idt_ptr.write(idt);
 
@@ -609,6 +630,11 @@ fn check_bp_selftest_frame(frame: &ExceptionFrame) -> bool {
 /// halts permanently.
 #[unsafe(no_mangle)]
 extern "sysv64" fn malrynth_exception_dispatch(frame: &mut ExceptionFrame) {
+    if frame.vector >= 32 {
+        crate::arch::x86_64::apic::dispatch_external_interrupt(frame);
+        return;
+    }
+
     if frame.vector == 3
         && BREAKPOINT_SELFTEST_ARMED.swap(false, Ordering::AcqRel)
         && check_bp_selftest_frame(frame)
@@ -640,17 +666,10 @@ extern "sysv64" fn malrynth_exception_dispatch(frame: &mut ExceptionFrame) {
 
     println!();
     println!("EXCEPTION FAULT");
-    if frame.vector == UNEXPECTED_VECTOR_SENTINEL {
-        println!(
-            "  vector: unexpected (>=32) ({} - {})",
-            meta.mnemonic, meta.name
-        );
-    } else {
-        println!(
-            "  vector: {} ({} - {})",
-            meta.vector, meta.mnemonic, meta.name
-        );
-    }
+    println!(
+        "  vector: {} ({} - {})",
+        meta.vector, meta.mnemonic, meta.name
+    );
     println!("  build: {VERSION} ({BUILD_IDENTITY})");
     println!("  error_code: {:#018x}", frame.error_code);
     println!(

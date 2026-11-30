@@ -12,9 +12,9 @@ use malrynth_kernel::memory::{
     Accounting, AddressSpace, BitmapAllocator, CanonicalRegion, DOUBLE_FAULT_STACK_BASE,
     DOUBLE_FAULT_STACK_SIZE, DirectMapTable, FrameRange, FrameSource, KERNEL_HEAP_BASE,
     KERNEL_HEAP_INITIAL_SIZE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_SIZE, KERNEL_STACK_WINDOW_BASE,
-    MAX_RAW_REGIONS, MapError, MappingPermissions, OwnershipKind, PAGE_SIZE, PageTable,
-    PageTableMemory, PagingError, PhysicalAddress, PhysicalAliasRun, PhysicalFrame, RawRegion,
-    ValidatedSegment, VirtualAddress, canonicalize, metadata_frames_required,
+    MAX_RAW_REGIONS, MMIO_WINDOW_LIMIT, MapError, MappingPermissions, OwnershipKind, PAGE_SIZE,
+    PageTable, PageTableMemory, PagingError, PhysicalAddress, PhysicalAliasRun, PhysicalFrame,
+    RawRegion, ValidatedSegment, VirtualAddress, canonicalize, metadata_frames_required,
     select_metadata_range_below, validate_kernel_segments,
 };
 
@@ -139,6 +139,7 @@ pub(crate) struct PreparedVirtualMemory {
     pub(crate) bitmap_words: usize,
     pub(crate) direct_map: &'static DirectMapTable,
     pub(crate) framebuffer: Result<MappedFramebuffer, FramebufferError>,
+    pub(crate) xapic_mmio_virt: Option<u64>,
     pub(crate) m1a_accounting: Accounting,
     pub(crate) m1b_accounting: Accounting,
     pub(crate) leaf_count: usize,
@@ -248,6 +249,16 @@ pub(crate) fn initialize(
             start: info.framebuffer.base_phys,
             len: info.framebuffer.size,
             kind: OwnershipKind::Framebuffer,
+        };
+        raw_count += 1;
+    }
+
+    let xapic_phys = crate::arch::x86_64::apic::probe_xapic_mmio_phys(max_phys_bits);
+    if let Some(apic_phys_base) = xapic_phys {
+        raw[raw_count] = RawRegion {
+            start: apic_phys_base,
+            len: PAGE_SIZE,
+            kind: OwnershipKind::Reserved,
         };
         raw_count += 1;
     }
@@ -511,6 +522,26 @@ pub(crate) fn initialize(
         )
     });
 
+    // 5b. Map 4 KiB Local APIC register frame (`IA32_APIC_BASE`) as `MmioUncached` at the top of
+    //     the Explicit MMIO Window (`0xFFFF_EFFF_FFFF_F000`), disjoint from RAM and GOP MMIO.
+    let xapic_mmio_virt = if let Some(apic_phys_base) = xapic_phys {
+        let lapic_virt = VirtualAddress::new(MMIO_WINDOW_LIMIT - PAGE_SIZE)
+            .ok_or(PagingError::InvalidVirtualAddress)?;
+        let mut frame_src = BootstrapFrameSource {
+            allocator: &mut allocator,
+        };
+        space.map_4k(
+            lapic_virt,
+            PhysicalAddress::new(apic_phys_base),
+            MappingPermissions::MmioUncached,
+            &mut frame_src,
+            &mut table_mem,
+        )?;
+        Some(lapic_virt.as_u64())
+    } else {
+        None
+    };
+
     // 6. Audit all page-table invariants (hierarchical W^X, MAXPHYADDR, empty lower half, AND
     //    cross-alias physical-frame permissions & cache consistency) before CR3 switch.
     let leaf_count = space.audit_invariants_with_scratch(&table_mem, true, alias_runs)?;
@@ -530,6 +561,7 @@ pub(crate) fn initialize(
         bitmap_words: words,
         direct_map,
         framebuffer,
+        xapic_mmio_virt,
         m1a_accounting: baseline,
         m1b_accounting,
         leaf_count,

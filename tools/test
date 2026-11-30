@@ -67,6 +67,7 @@ if [[ "${SKIP_BOOT}" == "0" ]]; then
     # The panic path never runs during a healthy boot, so it is exercised deliberately.
     step "panic path" "${MALRYNTH_ROOT}/tools/check-panic-path"
     step "M1C controlled CPU & memory fault paths" "${MALRYNTH_ROOT}/tools/check-fault-path"
+    step "M1D local APIC, timer IRQ & calibration matrix" "${MALRYNTH_ROOT}/tools/check-m1d-timer"
 
     # Reproducibility is a claim with a test, not a claim.
     step "reproducible build" "${MALRYNTH_ROOT}/tools/check-reproducible"

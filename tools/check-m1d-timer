@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# Validates M1D Local APIC initialization, timer interrupt delivery, 15-GPR preservation,
+# EOI acknowledgement, monotonic time progression, multi-CPU/RAM matrix, and clean refusal on
+# unsupported CPUs lacking an on-chip Local APIC (`-cpu qemu64,-apic`).
+set -Eeuo pipefail
+
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+need_cmd python3
+
+if [[ ! -f "${ESP_DIR}/EFI/BOOT/BOOTX64.EFI" || ! -f "${ESP_DIR}/malrynth/kernel.elf" ]]; then
+    "${MALRYNTH_ROOT}/tools/build" >/dev/null
+fi
+
+TEMP_DIR="$(mktemp -d)"
+cleanup() { rm -rf "${TEMP_DIR}"; }
+trap cleanup EXIT
+
+failures=0
+
+verify_supported_boot() {
+    local cpu_model="$1"
+    local mem_mib="$2"
+    local log_path="${TEMP_DIR}/serial-${cpu_model}-${mem_mib}.log"
+
+    info "M1D live timer check (cpu=${cpu_model}, mem=${mem_mib} MiB)"
+    if ! "${MALRYNTH_ROOT}/tools/run-qemu" --stage M1D_LOCAL --cpu "${cpu_model}" \
+        --memory-mib "${mem_mib}" --serial-log "${log_path}" --timeout 45 --quiet
+    then
+        fail "M1D boot failed on cpu=${cpu_model} (${mem_mib} MiB)"
+        failures=$((failures + 1))
+        return
+    fi
+
+    if python3 - "${log_path}" <<'PY'
+import re, sys
+from pathlib import Path
+
+raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).replace("\r", "")
+
+assert "MALRYNTH_M1D_LOCAL_TIMER_OK" in clean, "missing M1D local timer marker"
+assert "MALRYNTH_M1_BOOT_OK" not in clean, "premature final M1 marker emitted before M1F!"
+assert "gpr15_irq_preserved=true" in clean, "missing 15-GPR interrupt preservation proof"
+assert "eoi_isr_clear=true" in clean, "missing EOI ISR clear proof"
+
+m_irqs = re.search(r"delivered_irqs=(\d+)", clean)
+assert m_irqs and int(m_irqs.group(1)) >= 5, f"expected >=5 timer IRQs, saw: {clean}"
+
+m_clock = re.search(
+    r"clock: source=([a-z0-9-]+) tsc_hz=Some\((\d+)\) lapic_timer_hz=Some\((\d+)\)",
+    clean,
+)
+assert m_clock, f"expected calibrated tsc_hz and lapic_timer_hz on QEMU: {clean}"
+src, tsc_hz, lapic_hz = m_clock.group(1), int(m_clock.group(2)), int(m_clock.group(3))
+assert tsc_hz >= 10_000_000, f"implausible tsc_hz={tsc_hz}"
+assert lapic_hz >= 500_000, f"implausible lapic_hz={lapic_hz}"
+
+m_win = re.search(r"measured_ns=Some\((\d+)\) nominal_ns=(\d+)", clean)
+assert m_win, f"expected measured monotonic window: {clean}"
+meas_ns, nom_ns = int(m_win.group(1)), int(m_win.group(2))
+assert meas_ns > 0 and nom_ns > 0, f"non-positive window ({meas_ns}, {nom_ns})"
+print(
+    f"  verified {src}: tsc_hz={tsc_hz} lapic_hz={lapic_hz} irqs={m_irqs.group(1)} "
+    f"measured_ns={meas_ns} (nominal_ns={nom_ns})"
+)
+PY
+    then
+        ok "M1D timer + calibration invariants verified (${cpu_model}, ${mem_mib} MiB)"
+    else
+        fail "M1D timer invariant parsing failed (${cpu_model}, ${mem_mib} MiB)"
+        failures=$((failures + 1))
+    fi
+}
+
+verify_supported_boot "qemu64" 1024
+verify_supported_boot "Haswell" 2048
+
+# Negative hardware capability gate: `-cpu qemu64,-apic` must fail closed cleanly via CPUID
+# without panicking, `#GP` faulting, or emitting `MALRYNTH_M1D_LOCAL_TIMER_OK` / `MALRYNTH_M0_BOOT_OK`.
+NO_APIC_LOG="${TEMP_DIR}/serial-no-apic.log"
+info "M1D unsupported-CPU negative check (-cpu qemu64,-apic)"
+if "${MALRYNTH_ROOT}/tools/run-qemu" --stage M1D_LOCAL --cpu "qemu64,-apic" \
+    --serial-log "${NO_APIC_LOG}" --timeout 30 --quiet >/dev/null 2>&1
+then
+    fail "qemu64,-apic unexpectedly succeeded!"
+    failures=$((failures + 1))
+else
+    clean_noapic="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${NO_APIC_LOG}")"
+    if grep -q "FATAL: M1D local APIC / timer initialization failed: Validation(CpuLacksLocalApic)" <<< "${clean_noapic}" \
+        && grep -qxF "${BOOT_FAIL_MARKER}" <<< "${clean_noapic}" \
+        && ! grep -q "EXCEPTION FAULT" <<< "${clean_noapic}" \
+        && ! grep -q "KERNEL PANIC" <<< "${clean_noapic}" \
+        && ! grep -qxF "${M1D_LOCAL_OK_MARKER}" <<< "${clean_noapic}" \
+        && ! grep -qxF "${BOOT_OK_MARKER}" <<< "${clean_noapic}"
+    then
+        ok "qemu64,-apic failed closed cleanly with CpuLacksLocalApic (zero faults/panics)"
+    else
+        fail "qemu64,-apic did not produce clean CpuLacksLocalApic refusal"
+        printf '%s\n' "${clean_noapic}" >&2
+        failures=$((failures + 1))
+    fi
+fi
+
+if (( failures == 0 )); then
+    ok "all M1D local APIC & monotonic timer checks passed"
+    exit 0
+fi
+fail "${failures} M1D timer check(s) failed"
+exit 1

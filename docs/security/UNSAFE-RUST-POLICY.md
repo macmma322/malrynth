@@ -53,7 +53,8 @@ approved on skim.
 |---|---|---|
 | `core/abi/src/lib.rs` | `BootInfo::validate_raw_header` (`read_unaligned` at `offset_of!`) | Validates wire header fields before constructing `&BootInfo` |
 | `core/kernel/src/arch/x86_64/mod.rs` | `in`/`out`/`cli`/`hlt`, `CPUID`, `CR0`/`CR2`/`CR3`/`CR4`/`IA32_EFER`, `.text.boot` trampoline | No safe expression for CPU instructions or control registers |
-| `core/kernel/src/arch/x86_64/exceptions.rs` | `LGDT`/`LTR`/`LIDT`/`SGDT`/`SIDT`/`STR`, segment reloads, exception-entry stubs, `#BP` self-test, stack-bounded frame walk, `fault-test` | Hardware descriptor registers, interrupt/exception ABI entry, and deliberate fault injection |
+| `core/kernel/src/arch/x86_64/exceptions.rs` | `LGDT`/`LTR`/`LIDT`/`SGDT`/`SIDT`/`STR`, segment reloads, exception/IRQ entry stubs, `#BP` self-test, stack-bounded frame walk, `fault-test` | Hardware descriptor registers, interrupt/exception ABI entry, and deliberate fault injection |
+| `core/kernel/src/arch/x86_64/apic.rs` | `IA32_APIC_BASE`, 8259A PIC quarantine, `MmioUncached` xAPIC / x2APIC MSR access, 8254 PIT Ch2 calibration, `STI; HLT; CLI` IRQ self-test | Hardware interrupt controller registers and calibrated monotonic timer bring-up (M1D) |
 | `core/kernel/src/serial/mod.rs` | 16550 UART port I/O (`COM1`, bounded TX poll, `const` handle) | Polled port I/O before locks exist; no `static mut` `&mut` aliasing on exception entry |
 | `core/kernel/src/memory_boot.rs` | Early `.bss` scratch slices, M1A metadata arena zeroing/slices | Single-threaded early boot before heap exists; bounds validated by `canonicalize` |
 | `core/kernel/src/framebuffer.rs` | Volatile MMIO pixel writes (`MmioPixelSink`) | MMIO device writes inside M1A-reserved framebuffer bounds |

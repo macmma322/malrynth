@@ -12,6 +12,8 @@ compile_error!(
      handlers cannot emit XMM instructions without saving extended SIMD state."
 );
 
+/// M1D Local APIC, legacy 8259A PIC quarantine, timer calibration, and monotonic clock.
+pub mod apic;
 /// M1C GDT, TSS (`IST1`), 256-entry IDT, exception entry stubs, and fault injection.
 pub mod exceptions;
 
@@ -280,6 +282,179 @@ pub fn query_cpu_paging_info() -> CpuPagingInfo {
         vendor,
         brand,
     }
+}
+
+/// Hardware APIC and TSC capabilities queried via `CPUID` for M1D.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CpuInterruptTimeInfo {
+    /// Maximum basic `CPUID` leaf (`CPUID.00H:EAX`).
+    pub max_basic_leaf: u32,
+    /// Maximum extended `CPUID` leaf (`CPUID.80000000H:EAX`).
+    pub max_extended_leaf: u32,
+    /// Initial 8-bit Local APIC ID (`CPUID.01H:EBX[31:24]`).
+    pub initial_apic_id: u8,
+    /// `CPUID.01H:EDX[9]`: On-chip Local APIC present.
+    pub apic_supported: bool,
+    /// `CPUID.01H:ECX[21]`: x2APIC MSR mode supported.
+    pub x2apic_supported: bool,
+    /// `CPUID.01H:ECX[24]`: `IA32_TSC_DEADLINE` timer mode supported.
+    pub tsc_deadline_supported: bool,
+    /// `CPUID.01H:EDX[4]`: Time Stamp Counter (`RDTSC`) supported.
+    pub tsc_supported: bool,
+    /// `CPUID.80000001H:EDX[27]`: `RDTSCP` supported.
+    pub rdtscp_supported: bool,
+    /// `CPUID.80000007H:EDX[8]`: Invariant TSC supported.
+    pub tsc_invariant: bool,
+    /// `CPUID.01H:ECX[31]`: Running under a hypervisor (`Hypervisor Present` bit).
+    pub hypervisor_present: bool,
+}
+
+/// Queries CPU APIC and TSC/timer capabilities via `CPUID`.
+#[must_use]
+pub fn query_cpu_interrupt_time_info() -> CpuInterruptTimeInfo {
+    let (max_basic_leaf, _, _, _) = cpuid(0, 0);
+    let mut initial_apic_id = 0u8;
+    let mut apic_supported = false;
+    let mut x2apic_supported = false;
+    let mut tsc_deadline_supported = false;
+    let mut tsc_supported = false;
+    let mut hypervisor_present = false;
+
+    if max_basic_leaf >= 1 {
+        let (_, ebx, ecx, edx) = cpuid(1, 0);
+        initial_apic_id = (ebx >> 24) as u8;
+        tsc_supported = (edx & (1 << 4)) != 0;
+        apic_supported = (edx & (1 << 9)) != 0;
+        x2apic_supported = (ecx & (1 << 21)) != 0;
+        tsc_deadline_supported = (ecx & (1 << 24)) != 0;
+        hypervisor_present = (ecx & (1 << 31)) != 0;
+    }
+
+    let (max_extended_leaf, _, _, _) = cpuid(0x8000_0000, 0);
+    let mut rdtscp_supported = false;
+    if max_extended_leaf >= 0x8000_0001 {
+        let (_, _, _, ext_edx) = cpuid(0x8000_0001, 0);
+        rdtscp_supported = (ext_edx & (1 << 27)) != 0;
+    }
+    let mut tsc_invariant = false;
+    if max_extended_leaf >= 0x8000_0007 {
+        let (_, _, _, apm_edx) = cpuid(0x8000_0007, 0);
+        tsc_invariant = (apm_edx & (1 << 8)) != 0;
+    }
+
+    CpuInterruptTimeInfo {
+        max_basic_leaf,
+        max_extended_leaf,
+        initial_apic_id,
+        apic_supported,
+        x2apic_supported,
+        tsc_deadline_supported,
+        tsc_supported,
+        rdtscp_supported,
+        tsc_invariant,
+        hypervisor_present,
+    }
+}
+
+/// Reads a 64-bit Model-Specific Register (`RDMSR`).
+///
+/// # Safety
+///
+/// Caller must ensure `msr` is architecturally implemented on the running CPU so `rdmsr` does not
+/// raise `#GP(0)`.
+#[inline]
+#[must_use]
+pub unsafe fn rdmsr(msr: u32) -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: caller verified `msr` is valid at CPL 0.
+    unsafe {
+        asm!(
+            "rdmsr",
+            in("ecx") msr,
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Writes a 64-bit Model-Specific Register (`WRMSR`).
+///
+/// # Safety
+///
+/// Caller must ensure `msr` and `value` form an architecturally valid configuration at CPL 0.
+#[inline]
+pub unsafe fn wrmsr(msr: u32, value: u64) {
+    let low = value as u32;
+    let high = (value >> 32) as u32;
+    // SAFETY: caller verified `msr` and `value` are valid at CPL 0.
+    unsafe {
+        asm!(
+            "wrmsr",
+            in("ecx") msr,
+            in("eax") low,
+            in("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+}
+
+/// Reads the 64-bit Time Stamp Counter serialized with `LFENCE` (`LFENCE; RDTSC`).
+///
+/// # Safety
+///
+/// Caller must ensure `CPUID.01H:EDX.TSC` (and `SSE2`/`LFENCE`, architectural on all x86-64 CPUs)
+/// is supported.
+#[inline]
+#[must_use]
+pub unsafe fn rdtsc_serialized() -> u64 {
+    let (low, high): (u32, u32);
+    // SAFETY: `lfence` + `rdtsc` are unprivileged read-only x86-64 instructions when TSC exists.
+    unsafe {
+        asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nomem, nostack, preserves_flags),
+        );
+    }
+    (u64::from(high) << 32) | u64::from(low)
+}
+
+/// Reads the current `RFLAGS` register.
+#[inline]
+#[must_use]
+pub fn read_rflags() -> u64 {
+    let flags: u64;
+    // SAFETY: pushing/popping RFLAGS on the current kernel stack has no side effects.
+    unsafe {
+        asm!(
+            "pushfq",
+            "pop {}",
+            out(reg) flags,
+            options(nomem, preserves_flags),
+        );
+    }
+    flags
+}
+
+/// Executes `fn_body` with maskable interrupts disabled (`IF == 0`), restoring the prior `IF` bit
+/// on return.
+#[inline]
+pub fn without_interrupts<R>(fn_body: impl FnOnce() -> R) -> R {
+    let saved = read_rflags();
+    // SAFETY: `without_interrupts` restores `IF` below if it was previously set.
+    unsafe { disable_interrupts() };
+    let result = fn_body();
+    if (saved & (1 << 9)) != 0 {
+        // SAFETY: `IF` was previously enabled in this context, meaning IDT + stacks are active.
+        unsafe {
+            asm!("sti", options(nomem, nostack, preserves_flags));
+        }
+    }
+    result
 }
 
 /// Writes a byte to an x86 I/O port.

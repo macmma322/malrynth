@@ -22,6 +22,7 @@ from malrynth_tooling.runner import BootRunnerResult
 VALID_PANIC = """MALRYNTH_M1A_MEMORY_OK
 MALRYNTH_M1B_VMEM_OK
 MALRYNTH_M1C_EXCEPTIONS_OK
+MALRYNTH_M1D_LOCAL_TIMER_OK
 KERNEL PANIC
   at core/kernel/src/main.rs:244:9
 panic-test: this panic is intentional

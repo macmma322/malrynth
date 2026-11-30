@@ -72,32 +72,35 @@ readonly KERNEL_RUSTFLAGS LOADER_RUSTFLAGS
 # The exact stage and marker strings the kernel emits. Keep synchronized with
 # `tools/windows/malrynth_tooling/config.py` (`tests/windows-tooling/test_flag_contract.py`
 # verifies both definitions match).
-readonly EXPECTED_BOOT_STAGE="M1C"
+readonly EXPECTED_BOOT_STAGE="M1D_LOCAL"
 readonly BOOT_OK_MARKER="MALRYNTH_M0_BOOT_OK"
 readonly M1A_OK_MARKER="MALRYNTH_M1A_MEMORY_OK"
 readonly M1B_OK_MARKER="MALRYNTH_M1B_VMEM_OK"
 readonly M1C_OK_MARKER="MALRYNTH_M1C_EXCEPTIONS_OK"
+readonly M1D_LOCAL_OK_MARKER="MALRYNTH_M1D_LOCAL_TIMER_OK"
 readonly BOOT_FAIL_MARKER="MALRYNTH_M0_BOOT_FAIL"
 
-# Prints the ordered markers required for a normal boot of `<stage>` (`M0|M1A|M1B|M1C`).
+# Prints the ordered markers required for a normal boot of `<stage>` (`M0|M1A|M1B|M1C|M1D_LOCAL`).
 stage_required_markers() {
     case "${1:-}" in
-        M0)  printf '%s\n' "${BOOT_OK_MARKER}" ;;
-        M1A) printf '%s\n%s\n' "${M1A_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
-        M1B) printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
-        M1C) printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
-        *)   return 1 ;;
+        M0)        printf '%s\n' "${BOOT_OK_MARKER}" ;;
+        M1A)       printf '%s\n%s\n' "${M1A_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1B)       printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1C)       printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        *)         return 1 ;;
     esac
 }
 
 # Prints the prerequisite stage markers expected BEFORE a deliberate `panic-test` triggers.
 stage_panic_prerequisite_markers() {
     case "${1:-}" in
-        M0)  ;;
-        M1A) printf '%s\n' "${M1A_OK_MARKER}" ;;
-        M1B) printf '%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" ;;
-        M1C) printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" ;;
-        *)   return 1 ;;
+        M0)        ;;
+        M1A)       printf '%s\n' "${M1A_OK_MARKER}" ;;
+        M1B)       printf '%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" ;;
+        M1C)       printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" ;;
+        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" ;;
+        *)         return 1 ;;
     esac
 }
 
@@ -129,7 +132,7 @@ classify_boot_serial() {
         fi
         if [[ "${trimmed}" == *"MALRYNTH_"* ]]; then
             case "${trimmed}" in
-                "${BOOT_OK_MARKER}"|"${M1A_OK_MARKER}"|"${M1B_OK_MARKER}"|"${M1C_OK_MARKER}")
+                "${BOOT_OK_MARKER}"|"${M1A_OK_MARKER}"|"${M1B_OK_MARKER}"|"${M1C_OK_MARKER}"|"${M1D_LOCAL_OK_MARKER}")
                     local prev
                     for prev in "${seen_markers[@]}"; do
                         if [[ "${prev}" == "${trimmed}" ]]; then

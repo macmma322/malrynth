@@ -35,11 +35,19 @@ assert_eq \
     "ok" \
     "complete M1B sequence"
 
-# 1b. Complete M1C marker sequence succeeds.
+# 1b. Complete M1C and M1D_LOCAL marker sequences succeed.
 assert_eq \
     "$(classify_boot_serial M1C $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M0_BOOT_OK\n')" \
     "ok" \
     "complete M1C sequence"
+assert_eq \
+    "$(classify_boot_serial M1D_LOCAL $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M1D_LOCAL_TIMER_OK\nMALRYNTH_M0_BOOT_OK\n')" \
+    "ok" \
+    "complete M1D_LOCAL sequence"
+assert_eq \
+    "$(classify_boot_serial M1D_LOCAL $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M0_BOOT_OK\n')" \
+    "missing-stage-marker" \
+    "missing M1D_LOCAL marker"
 
 # 1c. A final M0 marker without M1C is rejected at the M1C stage.
 assert_eq \

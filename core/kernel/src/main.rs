@@ -451,6 +451,66 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     println!("  self-test: #BP (int3 -> iretq) 15-GPR + RIP + RSP preservation verified");
     println!("MALRYNTH_M1C_EXCEPTIONS_OK");
 
+    // SAFETY: M1C has installed the 256-entry IDT and guarded stacks, `RFLAGS.IF == 0`, and
+    // `ctx.xapic_mmio_virt` maps the 4 KiB `IA32_APIC_BASE` frame `MmioUncached` disjoint from RAM.
+    let m1d_time = match unsafe {
+        arch::x86_64::apic::initialize_and_verify(ctx.max_phys_bits, ctx.xapic_mmio_virt)
+    } {
+        Ok(state) => state,
+        Err(error) => {
+            println!("FATAL: M1D local APIC / timer initialization failed: {error}");
+            println!("{BOOT_FAIL_MARKER}");
+            halt_forever();
+        }
+    };
+
+    if let malrynth_kernel::interrupts::ApicOperatingMode::XApicMmio { phys_base } = m1d_time.mode
+        && ctx
+            .direct_map
+            .phys_to_virt(PhysicalAddress::new(phys_base))
+            .is_some()
+    {
+        println!("FATAL: Local APIC MMIO page exposed in RAM direct map");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+
+    println!("M1D local APIC & monotonic time (I/O APIC routing awaits M1E MADT):");
+    match m1d_time.mode {
+        malrynth_kernel::interrupts::ApicOperatingMode::XApicMmio { phys_base } => {
+            println!(
+                "  lapic: mode=xAPIC phys={phys_base:#018x} mmio={:#018x} id={} ver={:#04x} max_lvt={} bsp={}",
+                m1d_time.mmio_virt,
+                m1d_time.apic_id,
+                m1d_time.apic_version,
+                m1d_time.max_lvt_entry,
+                m1d_time.is_bsp
+            );
+        }
+        malrynth_kernel::interrupts::ApicOperatingMode::X2ApicMsr => {
+            println!(
+                "  lapic: mode=x2APIC-MSR id={} ver={:#04x} max_lvt={} bsp={}",
+                m1d_time.apic_id, m1d_time.apic_version, m1d_time.max_lvt_entry, m1d_time.is_bsp
+            );
+        }
+    }
+    println!("  vectors: pic8259=0x20..0x2f(masked) timer=0x30 error=0xfe spurious=0xff(no-EOI)");
+    println!(
+        "  clock: source={} tsc_hz={:?} lapic_timer_hz={:?} invariant_tsc={} spread_ppm={}",
+        m1d_time.calibration.source.as_str(),
+        m1d_time.calibration.tsc_hz,
+        m1d_time.calibration.lapic_timer_hz,
+        m1d_time.tsc_invariant,
+        m1d_time.calibration.spread_ppm
+    );
+    println!(
+        "  timer validation: delivered_irqs={} gpr15_irq_preserved=true eoi_isr_clear=true measured_ns={:?} nominal_ns={}",
+        m1d_time.delivered_timer_irqs,
+        m1d_time.measured_window_nanos,
+        m1d_time.expected_window_nanos
+    );
+    println!("MALRYNTH_M1D_LOCAL_TIMER_OK");
+
     report_framebuffer(info);
     match ctx.framebuffer {
         Ok(mapped) => {
@@ -458,7 +518,7 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
             let snapshot = DiagnosticSnapshot {
                 version: VERSION,
                 build_identity: BUILD_IDENTITY,
-                stage: "M1C (VMEM + MMIO + EXCEPTIONS)",
+                stage: "M1D-LOCAL (VMEM + EXCEPTIONS + LAPIC + TIME)",
                 cpu_vendor: cpu.vendor_str(),
                 cpu_brand: cpu.brand_str(),
                 max_phys_bits: cpu.max_phys_bits,
@@ -474,13 +534,13 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
                 heap_used_bytes: heap_after.used_bytes,
                 fb_phys_base: mapped.base_phys(),
                 fb_virt_base: mapped.virt_base(),
-                exception_status: "ACTIVE (GDT + TSS/IST1 + IDT 256, #BP OK)",
+                exception_status: "ACTIVE (IDT 256 + LAPIC 0x30/0xFE/0xFF + TSC OK)",
                 final_result: if cfg!(feature = "panic-test") {
                     "PANIC-TEST INJECTION NEXT"
                 } else if cfg!(feature = "fault-test") {
                     "FAULT-TEST INJECTION NEXT"
                 } else {
-                    "MALRYNTH_M0_BOOT_OK (M0 + M1A + M1B + M1C)"
+                    "MALRYNTH_M0_BOOT_OK (M0 + M1A..M1D-LOCAL)"
                 },
             };
             // SAFETY: `CR3` has switched to `ctx.pml4_phys`, where `mapped` was mapped `RW-` MMIO
