@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Runs the isolated host-side ELF64 parser fuzzing harness (`tools/elf-fuzz/`).
+#
+# Usage:
+#   tools/fuzz-elf [--iterations N] [--seed HEX] [--corpus-dir PATH] [--json]
+
+set -Eeuo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-${HOME}/.cache/malrynth-target-fuzz}"
+MANIFEST="${ROOT}/tools/elf-fuzz/Cargo.toml"
+DEFAULT_CORPUS="${ROOT}/build/elf-fuzz-corpus"
+
+has_corpus_arg=0
+for arg in "$@"; do
+    if [[ "${arg}" == "--corpus-dir" || "${arg}" == "--dump-corpus" || "${arg}" == "-h" || "${arg}" == "--help" ]]; then
+        has_corpus_arg=1
+        break
+    fi
+done
+
+if (( has_corpus_arg == 0 )); then
+    exec cargo run --offline --manifest-path "${MANIFEST}" --release -- \
+        --corpus-dir "${DEFAULT_CORPUS}" "$@"
+else
+    exec cargo run --offline --manifest-path "${MANIFEST}" --release -- "$@"
+fi

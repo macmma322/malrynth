@@ -16,7 +16,14 @@ from .pe_diff import diff_pe
 from .pe_inspect import format_pe_report, inspect_pe
 from .panic import check_panic_path
 from .runner import run_qemu_boot
-from .usb import create_mock_image, plan_usb_image, verify_mock_image
+from .usb import (
+    create_mock_image,
+    manifest_sidecar_path,
+    plan_usb_image,
+    verify_bootable_disk_image,
+    verify_mock_image,
+)
+from .usb_gui import launch_usb_gui, run_gui_self_test
 from .util import format_fail, format_info, format_ok, format_warn
 from .verify import validate_kernel_elf, validate_loader_pe
 
@@ -95,9 +102,11 @@ def cmd_check_panic_path(args: argparse.Namespace) -> int:
 
 def cmd_hardware_inspect(args: argparse.Namespace) -> int:
     inventory = inspect_hardware()
-    result = {"inventory": inventory, "compatibility": compatibility_profile(inventory)}
+    compat = compatibility_profile(inventory)
+    result = {"inventory": inventory, "compatibility": compat}
     if args.json:
         import json
+
         print(json.dumps(result, sort_keys=True))
     else:
         print(f"platform: {inventory['platform']}")
@@ -106,8 +115,14 @@ def cmd_hardware_inspect(args: argparse.Namespace) -> int:
         print(f"cpu_count: {inventory['cpu_count']}")
         print(f"memory_bytes: {inventory['memory_bytes']}")
         print(f"firmware: {inventory['firmware']}")
-        print(f"memory_sufficient_m1a: {result['compatibility']['memory_sufficient_m1a']}")
-        print(f"compatibility: {result['compatibility']['status']}")
+        fw_uefi = inventory.get("firmware_uefi")
+        if isinstance(fw_uefi, dict):
+            print(f"secure_boot: {fw_uefi.get('secure_boot', 'unknown')}")
+        print(f"memory_sufficient_m1a: {compat['memory_sufficient_m1a']}")
+        print(f"compatibility: {compat['status']}")
+        if "malrynth_boot_compatibility" in compat:
+            print(f"malrynth_boot_compatibility: {compat['malrynth_boot_compatibility']}")
+            print(f"malrynth_native_driver_status: {compat['malrynth_native_driver_status']}")
     return 0
 
 
@@ -133,24 +148,53 @@ def cmd_usb_create(args: argparse.Namespace) -> int:
         sidecar = create_mock_image(plan)
         print(f"created: {plan.image}")
         print(f"mock_target_record: {sidecar}")
+        if plan.esp_dir:
+            print(f"manifest_record: {manifest_sidecar_path(plan.image)}")
         return 0
-    except (Exception) as error:
+    except Exception as error:
         print(format_fail(f"USB image operation refused: {error}"), file=sys.stderr)
         return 1
 
 
 def cmd_usb_verify(args: argparse.Namespace) -> int:
     try:
-        report = verify_mock_image(Path(args.image))
+        img = Path(args.image)
+        if args.standalone:
+            report = verify_bootable_disk_image(img)
+        else:
+            report = verify_mock_image(img)
         print(f"verified: {report['image']}")
-        print(f"target: {report['target']}")
+        if "target" in report:
+            print(f"target: {report['target']}")
         print(f"layout: {report['layout']}")
         print(f"size_bytes: {report['size_bytes']}")
         print(f"sha256: {report['sha256']}")
+        if "boot_abi_version" in report:
+            print(f"boot_abi_version: {report['boot_abi_version']}")
         return 0
     except Exception as error:
         print(format_fail(f"USB image verification failed: {error}"), file=sys.stderr)
         return 1
+
+
+def cmd_usb_gui(args: argparse.Namespace) -> int:
+    if args.self_test or args.headless_check:
+        try:
+            report = run_gui_self_test()
+            if args.json:
+                import json
+
+                print(json.dumps(report, sort_keys=True))
+            else:
+                print(f"usb_gui_self_test: {report['status']}")
+                if report.get("status") == "passed":
+                    print(f"verified_layout: {report['verified_layout']}")
+                    print(f"boot_abi_version: {report['boot_abi_version']}")
+            return 0
+        except Exception as error:
+            print(format_fail(f"USB GUI self-test failed: {error}"), file=sys.stderr)
+            return 1
+    return launch_usb_gui()
 
 
 def cmd_test(args: argparse.Namespace) -> int:
@@ -309,7 +353,26 @@ def main(argv: list[str] | None = None) -> int:
 
     p_usb_verify = subparsers.add_parser("usb-verify", help="Verify a disposable mock USB image and sidecar")
     p_usb_verify.add_argument("--image", required=True, help="Disposable mock image path")
+    p_usb_verify.add_argument(
+        "--standalone",
+        action="store_true",
+        help="Verify a bootable GPT+FAT32 .img directly without requiring a .mock-target sidecar",
+    )
     p_usb_verify.set_defaults(func=cmd_usb_verify)
+
+    p_usb_gui = subparsers.add_parser("usb-gui", help="Launch Malrynth USB Creator v2 GUI prototype")
+    p_usb_gui.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run automated widget-tree and controller self-test",
+    )
+    p_usb_gui.add_argument(
+        "--headless-check",
+        action="store_true",
+        help="Alias for --self-test (uses xvfb-run when DISPLAY is absent)",
+    )
+    p_usb_gui.add_argument("--json", action="store_true", help="Emit self-test report as JSON")
+    p_usb_gui.set_defaults(func=cmd_usb_gui)
 
     # pe-inspect
     p_pe_inspect = subparsers.add_parser("pe-inspect", help="Inspect structural PE/COFF header of a binary")
