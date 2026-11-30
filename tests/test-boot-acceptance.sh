@@ -232,4 +232,3 @@ PY
 fi
 
 echo "stage-aware boot acceptance regressions passed"
-
