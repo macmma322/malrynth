@@ -553,7 +553,7 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         halt_forever();
     }
 
-    println!("M1D local APIC & monotonic time (I/O APIC routing awaits M1E MADT):");
+    println!("M1D local APIC & monotonic time:");
     match m1d_time.mode {
         malrynth_kernel::interrupts::ApicOperatingMode::XApicMmio { phys_base } => {
             println!(
@@ -624,6 +624,16 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         madt.local_nmis().len(),
         madt.skipped_unknown_records
     );
+    // SAFETY: memory_boot mapped every MADT-discovered I/O APIC page as uncached MMIO before
+    // CR3, the IDT and Local APIC are active, and the routing routine masks all other entries.
+    if let Err(error) = unsafe {
+        arch::x86_64::ioapic::initialize_and_verify(&madt, ctx.io_apic_mmio_virt, m1d_time.apic_id)
+    } {
+        println!("FATAL: M1D I/O APIC routing failed: {error}");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+    println!("MALRYNTH_M1D_IOAPIC_OK");
     println!("MALRYNTH_M1E_MADT_OK");
 
     report_framebuffer(info);

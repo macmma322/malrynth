@@ -21,6 +21,9 @@ pub const LEGACY_PIC_VECTOR_END: u8 = 0x2F;
 /// IDT vector assigned to the Local APIC timer (`0x30` = 48, APIC priority class 3).
 pub const LAPIC_TIMER_VECTOR: u8 = 0x30;
 
+/// First bounded I/O APIC routed vector used by the M1D acceptance path.
+pub const IOAPIC_ROUTED_VECTOR: u8 = 0x31;
+
 /// IDT vector assigned to the Local APIC internal error LVT (`0xFE` = 254).
 pub const LAPIC_ERROR_VECTOR: u8 = 0xFE;
 
@@ -195,6 +198,8 @@ pub enum InterruptDisposition {
     },
     /// Calibrated Local APIC timer interrupt (`0x30`).
     LocalApicTimer,
+    /// Controlled I/O APIC routed interrupt (`0x31`).
+    IoApicRouted,
     /// Local APIC internal error interrupt (`0xFE`).
     LocalApicError,
     /// Local APIC spurious interrupt (`0xFF`, **never** send `EOI`).
@@ -218,6 +223,8 @@ impl InterruptDisposition {
             }
         } else if vector == LAPIC_TIMER_VECTOR {
             Self::LocalApicTimer
+        } else if vector == IOAPIC_ROUTED_VECTOR {
+            Self::IoApicRouted
         } else if vector == LAPIC_ERROR_VECTOR {
             Self::LocalApicError
         } else if vector == LAPIC_SPURIOUS_VECTOR {

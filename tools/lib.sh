@@ -78,6 +78,7 @@ readonly M1A_OK_MARKER="MALRYNTH_M1A_MEMORY_OK"
 readonly M1B_OK_MARKER="MALRYNTH_M1B_VMEM_OK"
 readonly M1C_OK_MARKER="MALRYNTH_M1C_EXCEPTIONS_OK"
 readonly M1D_LOCAL_OK_MARKER="MALRYNTH_M1D_LOCAL_TIMER_OK"
+readonly M1D_IOAPIC_OK_MARKER="MALRYNTH_M1D_IOAPIC_OK"
 readonly M1E_MADT_OK_MARKER="MALRYNTH_M1E_MADT_OK"
 readonly BOOT_FAIL_MARKER="MALRYNTH_M0_BOOT_FAIL"
 
@@ -88,7 +89,7 @@ stage_required_markers() {
         M1A)       printf '%s\n%s\n' "${M1A_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
         M1B)       printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
         M1C)       printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
-        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
         *)         return 1 ;;
     esac
 }
@@ -100,7 +101,7 @@ stage_panic_prerequisite_markers() {
         M1A)       printf '%s\n' "${M1A_OK_MARKER}" ;;
         M1B)       printf '%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" ;;
         M1C)       printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" ;;
-        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" ;;
+        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" ;;
         *)         return 1 ;;
     esac
 }
@@ -133,7 +134,7 @@ classify_boot_serial() {
         fi
         if [[ "${trimmed}" == *"MALRYNTH_"* ]]; then
             case "${trimmed}" in
-                "${BOOT_OK_MARKER}"|"${M1A_OK_MARKER}"|"${M1B_OK_MARKER}"|"${M1C_OK_MARKER}"|"${M1D_LOCAL_OK_MARKER}"|"${M1E_MADT_OK_MARKER}")
+                "${BOOT_OK_MARKER}"|"${M1A_OK_MARKER}"|"${M1B_OK_MARKER}"|"${M1C_OK_MARKER}"|"${M1D_LOCAL_OK_MARKER}"|"${M1D_IOAPIC_OK_MARKER}"|"${M1E_MADT_OK_MARKER}")
                     local prev
                     for prev in "${seen_markers[@]}"; do
                         if [[ "${prev}" == "${trimmed}" ]]; then

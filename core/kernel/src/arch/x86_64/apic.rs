@@ -66,6 +66,7 @@ static CLOCK_LAST_TICKS: AtomicU64 = AtomicU64::new(0);
 static CLOCK_LAST_NANOS: AtomicU64 = AtomicU64::new(0);
 
 static TIMER_IRQ_TICKS: AtomicU64 = AtomicU64::new(0);
+static IOAPIC_IRQ_TICKS: AtomicU64 = AtomicU64::new(0);
 static SPURIOUS_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static ERROR_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_LAPIC_ESR: AtomicU32 = AtomicU32::new(0);
@@ -355,6 +356,12 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
             // SAFETY: Local APIC timer interrupt sets `ISR[0x30]`; `EOI` must precede `iretq`.
             unsafe { lapic_send_eoi() };
         }
+        InterruptDisposition::IoApicRouted => {
+            IOAPIC_IRQ_TICKS.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: vector 0x31 is a configured I/O APIC delivery and therefore sets a LAPIC
+            // ISR bit which must be acknowledged before iretq.
+            unsafe { lapic_send_eoi() };
+        }
         InterruptDisposition::LocalApicError => {
             // SAFETY: Intel SDM §10.5.3 requires writing `0` to `ESR` before reading latched bits
             // in xAPIC mode (in x2APIC mode writing `0` clears/updates `ESR` cleanly as well).
@@ -402,6 +409,22 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
         }
         InterruptDisposition::CpuException(_) => {}
     }
+}
+
+/// Returns the number of controlled I/O APIC routed interrupts observed since reset.
+pub(crate) fn ioapic_irq_count() -> u64 {
+    IOAPIC_IRQ_TICKS.load(Ordering::Acquire)
+}
+
+/// Resets the controlled I/O APIC routed interrupt counter for one acceptance run.
+pub(crate) fn reset_ioapic_irq_count() {
+    IOAPIC_IRQ_TICKS.store(0, Ordering::Release);
+}
+
+/// Checks whether a Local APIC ISR bit remains set for a vector.
+pub(crate) unsafe fn vector_in_service(vector: u8) -> bool {
+    // SAFETY: caller runs with the Local APIC initialized and interrupts masked.
+    unsafe { lapic_is_in_service(vector) }
 }
 
 /// Measures `(tsc_delta, lapic_delta)` over one `PIT_RELOAD_10MS` (`~10 ms`) window using 8254 PIT

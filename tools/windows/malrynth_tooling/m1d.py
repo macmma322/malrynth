@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
 
-from .config import BOOT_OK_MARKER, M1D_LOCAL_OK_MARKER, M1E_MADT_OK_MARKER, MalrynthConfig
+from .config import BOOT_OK_MARKER, M1D_IOAPIC_OK_MARKER, M1D_LOCAL_OK_MARKER, M1E_MADT_OK_MARKER, MalrynthConfig
 from .runner import run_qemu_boot
 
 M1D_STAGE = "M1D_LOCAL"
@@ -63,6 +63,7 @@ def evaluate_m1d_output(output: str) -> M1DOutputCheck:
         return indices[0] if len(indices) == 1 else None
 
     local_index = exact_marker(M1D_LOCAL_OK_MARKER, "local timer")
+    ioapic_index = exact_marker(M1D_IOAPIC_OK_MARKER, "I/O APIC")
     madt_index = exact_marker(M1E_MADT_OK_MARKER, "MADT")
     boot_index = exact_marker(BOOT_OK_MARKER, "boot")
     require(
@@ -71,10 +72,19 @@ def evaluate_m1d_output(output: str) -> M1DOutputCheck:
         "MADT marker is out of order",
     )
     require(
-        madt_index is not None
-        and madt_index > 0
-        and lines[madt_index - 1].startswith("rsdp=")
-        and any(line == "M1E ACPI MADT topology (validated, read-only firmware mapping):" for line in lines[:madt_index]),
+        local_index is not None and ioapic_index is not None and local_index < ioapic_index,
+        "I/O APIC follows local timer",
+        "I/O APIC marker is out of order",
+    )
+    summary_index = next(
+        (index for index, line in enumerate(lines) if line.startswith("rsdp=") and (madt_index is None or index < madt_index)),
+        None,
+    )
+    require(
+        summary_index is not None
+        and ioapic_index is not None
+        and ioapic_index < (madt_index if madt_index is not None else len(lines))
+        and any(line == "M1E ACPI MADT topology (validated, read-only firmware mapping):" for line in lines[:madt_index] if madt_index is not None),
         "validated MADT summary precedes marker",
         "MADT marker lacks validated topology summary",
     )
