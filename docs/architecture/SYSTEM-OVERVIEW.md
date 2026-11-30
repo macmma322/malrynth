@@ -1,9 +1,10 @@
 # Malrynth System Overview
 
 **Status:** PROPOSED (architecture). Integrated on `main` through M0 boot and M1A physical-memory
-ownership; M1B higher-half virtual memory, GOP MMIO diagnostics, and M1C exception handling are
-implemented and QEMU-verified on the `feature/m1c-hardware-readiness` candidate branch (pending
-maintainer merge and ADR-0007 sign-off); M1D+ and higher milestones remain unimplemented.
+ownership; M1B higher-half virtual memory, GOP MMIO diagnostics, M1C exception handling, M1D-local
+APIC/time, and bounded live M1E MADT discovery are implemented and QEMU-verified on continuation
+branches (pending maintainer merge and ADR-0007 sign-off); M1D I/O APIC routing, M1F, and higher
+milestones remain unimplemented.
 
 ## What Malrynth is
 
@@ -63,7 +64,7 @@ architecture-specific code is confined behind `core/kernel/src/arch/`, so ARM64 
 additive change rather than a rewrite. `arch/mod.rs` enforces this with a `compile_error!`
 on unsupported targets rather than a silent stub.
 
-## Current state (M1A integrated on `main`; M1B + M1C verified in QEMU on candidate branch)
+## Current state (M1A integrated on `main`; M1B + M1C verified in QEMU on candidate branch; M1D-local and M1E parser verified on continuation branch)
 
 Implemented and verified in QEMU on this branch:
 
@@ -81,9 +82,9 @@ Implemented and verified in QEMU on this branch:
 - M1C owned `GDT`, 64-bit `TSS` with guarded `IST1` double-fault stack, 256-entry `IDT`,
   `#BP` (`int3` → `iretq`) register-preservation self-test, and 10-case controlled CPU/memory
   fault diagnostics.
-- Deterministic QEMU boot, panic-path, fault-suite, and reproducibility checks on Linux plus
-  Windows GitHub Actions CI build/tooling checks. Physical bare-metal verification remains pending.
+- M1D-local Local APIC and monotonic-time checks, bounded live ACPI MADT discovery, deterministic
+  QEMU boot, panic-path, fault-suite, and reproducibility checks on Linux plus Windows GitHub
+  Actions CI build/tooling checks. Physical bare-metal verification remains pending.
 
-Not implemented, and not pretended to be: local APIC, external interrupt routing, timers (M1D),
-ACPI MADT discovery (M1E), SMP (M1F), user mode, processes, scheduling, syscalls, capabilities,
+Not implemented, and not pretended to be: M1D I/O APIC external interrupt routing, SMP (M1F), user mode, processes, scheduling, syscalls, capabilities,
 IPC, drivers, filesystems, networking, general graphics, and every application.

@@ -36,13 +36,18 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use malrynth_abi::{
     BOOTSTRAP_IDENTITY_LIMIT, BootInfo, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, PixelFormat,
 };
+use malrynth_kernel::acpi::{
+    AcpiError, AcpiPhysicalReader, MAX_ACPI_TABLE_BYTES, MadtTopology, discover_madt_phys,
+    parse_madt_bytes, parse_rsdp, read_validated_sdt, validate_firmware_table_ownership,
+};
 use malrynth_kernel::framebuffer::{
     DiagnosticSnapshot, FatalBannerInfo, MappedFramebuffer, MmioPixelSink, render_boot_diagnostics,
     render_fatal_banner, render_panic_banner,
 };
 use malrynth_kernel::memory::{
-    DIRECT_MAP_BASE, DOUBLE_FAULT_STACK_BASE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE,
-    KernelHeap, PhysicalAddress,
+    CanonicalRegion, DIRECT_MAP_BASE, DOUBLE_FAULT_STACK_BASE, DirectMapTable,
+    KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE, KernelHeap, MappingPermissions, PAGE_SIZE,
+    PhysicalAddress,
 };
 
 #[global_allocator]
@@ -96,6 +101,79 @@ fn publish_post_cr3_framebuffer(mapped: MappedFramebuffer) {
     FB_STRIDE_PX.store(geom.stride_px(), Ordering::Relaxed);
     FB_FORMAT.store(format_code, Ordering::Relaxed);
     FB_MMIO_READY.store(true, Ordering::Release);
+}
+
+struct LiveAcpiReader<'a> {
+    direct_map: &'a DirectMapTable,
+    canonical: &'a [CanonicalRegion],
+}
+
+impl AcpiPhysicalReader for LiveAcpiReader<'_> {
+    fn read_physical(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), AcpiError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        validate_firmware_table_ownership(phys_addr, dst.len() as u64, self.canonical)?;
+
+        let mut copied = 0usize;
+        while copied < dst.len() {
+            let cursor = phys_addr
+                .checked_add(copied as u64)
+                .ok_or(AcpiError::InvalidPhysicalAddress)?;
+            let offset = (cursor % PAGE_SIZE) as usize;
+            let chunk_len = (PAGE_SIZE as usize - offset).min(dst.len() - copied);
+            let end = cursor
+                .checked_add(chunk_len as u64)
+                .ok_or(AcpiError::InvalidPhysicalAddress)?;
+            let Some(range) = self
+                .direct_map
+                .ranges()
+                .iter()
+                .find(|range| range.contains(cursor) && range.contains(end - 1))
+            else {
+                return Err(AcpiError::PhysicalReadFailed);
+            };
+            if range.perms != MappingPermissions::ReadOnly {
+                return Err(AcpiError::PhysicalReadFailed);
+            }
+            let virt = self
+                .direct_map
+                .phys_to_virt(PhysicalAddress::new(cursor))
+                .ok_or(AcpiError::PhysicalReadFailed)?
+                .as_u64();
+            // SAFETY: ownership validation accepted only firmware-reserved pages, the direct-map
+            // range is read-only and covers the complete chunk, and `dst` is a valid output slice.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    virt as *const u8,
+                    dst.as_mut_ptr().add(copied),
+                    chunk_len,
+                );
+            }
+            copied += chunk_len;
+        }
+        Ok(())
+    }
+}
+
+fn discover_live_madt(
+    rsdp_phys: u64,
+    max_phys_bits: u8,
+    direct_map: &DirectMapTable,
+) -> Result<MadtTopology, AcpiError> {
+    if rsdp_phys == 0 {
+        return Err(AcpiError::InvalidPhysicalAddress);
+    }
+    let canonical = memory_boot::canonical_regions();
+    let reader = LiveAcpiReader {
+        direct_map,
+        canonical,
+    };
+    let rsdp = parse_rsdp(rsdp_phys, max_phys_bits, &reader)?;
+    let madt_phys = discover_madt_phys(&rsdp, max_phys_bits, &reader)?;
+    let mut scratch = [0u8; MAX_ACPI_TABLE_BYTES];
+    let (_, madt_bytes) = read_validated_sdt(madt_phys, max_phys_bits, &reader, &mut scratch)?;
+    parse_madt_bytes(madt_bytes, max_phys_bits)
 }
 
 /// Claims exclusive one-shot fatal framebuffer access and returns the active [`MappedFramebuffer`]
@@ -510,6 +588,43 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         m1d_time.expected_window_nanos
     );
     println!("MALRYNTH_M1D_LOCAL_TIMER_OK");
+
+    let madt = match discover_live_madt(info.acpi_rsdp_phys, ctx.max_phys_bits, ctx.direct_map) {
+        Ok(topology) => topology,
+        Err(error) => {
+            println!("FATAL: live ACPI RSDP/RSDT/XSDT/MADT discovery failed: {error:?}");
+            println!("{BOOT_FAIL_MARKER}");
+            halt_forever();
+        }
+    };
+    if madt.local_apics().is_empty() {
+        println!("FATAL: live MADT contains no usable Local APIC entries");
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+    if let malrynth_kernel::interrupts::ApicOperatingMode::XApicMmio { phys_base } = m1d_time.mode
+        && madt.local_apic_phys != phys_base
+    {
+        println!(
+            "FATAL: live MADT Local APIC base {:#018x} disagrees with IA32_APIC_BASE {phys_base:#018x}",
+            madt.local_apic_phys
+        );
+        println!("{BOOT_FAIL_MARKER}");
+        halt_forever();
+    }
+    println!("M1E ACPI MADT topology (validated, read-only firmware mapping):");
+    println!(
+        "  rsdp={:#018x} lapic={:#018x} legacy_pic={} local_apics={} io_apics={} source_overrides={} local_nmis={} skipped_unknown={}",
+        info.acpi_rsdp_phys,
+        madt.local_apic_phys,
+        madt.has_legacy_8259_pic,
+        madt.local_apics().len(),
+        madt.io_apics().len(),
+        madt.source_overrides().len(),
+        madt.local_nmis().len(),
+        madt.skipped_unknown_records
+    );
+    println!("MALRYNTH_M1E_MADT_OK");
 
     report_framebuffer(info);
     match ctx.framebuffer {

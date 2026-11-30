@@ -58,7 +58,7 @@ approved on skim.
 | `core/kernel/src/serial/mod.rs` | 16550 UART port I/O (`COM1`, bounded TX poll, `const` handle) | Polled port I/O before locks exist; no `static mut` `&mut` aliasing on exception entry |
 | `core/kernel/src/memory_boot.rs` | Early `.bss` scratch slices, M1A metadata arena zeroing/slices | Single-threaded early boot before heap exists; bounds validated by `canonicalize` |
 | `core/kernel/src/framebuffer.rs` | Volatile MMIO pixel writes (`MmioPixelSink`) | MMIO device writes inside M1A-reserved framebuffer bounds |
-| `core/kernel/src/main.rs` | `.bss` zeroing; `BootInfo` deref; entry/trampoline handoff | Linker symbols and the loader contract |
+| `core/kernel/src/main.rs` | `.bss` zeroing; `BootInfo` deref; entry/trampoline handoff; bounded read-only ACPI direct-map reads | Linker symbols, the loader contract, and validated firmware ownership/direct-map ranges |
 | `core/boot/uefi/src/main.rs` | Image placement, `ExitBootServices`, kernel entry | Firmware interaction and control transfer |
 | `core/kernel/src/debug/mod.rs` | Reading `rbp`; dereferencing frame pointers | No safe way to walk a stack; **every frame is validated before dereference** (alignment, direction, bounded gap) precisely because the input is a possibly-corrupt stack |
 | `core/kernel/src/memory/paging.rs` / `heap.rs` (M1B) | Page-table frame access, `CR3` activation, `GlobalAlloc` backing | Hardware page-table walking and Rust allocator interface |

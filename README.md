@@ -26,7 +26,7 @@ Linux is a development host, a compatibility target, and a source of architectur
 
 ---
 
-## Status: M1A integrated on `main`; M1B + M1C candidate verified in QEMU on branch
+## Status: M1A integrated on `main`; M1B + M1C candidate verified in QEMU; M1D-local and M1E parser verified on continuation branches
 
 Malrynth's status is tracked explicitly by evidence boundary rather than merged into a single claim:
 
@@ -36,6 +36,8 @@ Malrynth's status is tracked explicitly by evidence boundary rather than merged 
   - Hardened `ET_EXEC` ELF64 loader (`malboot`) enforcing W^X segments, checked bounds/overlap arithmetic, `< 4 GiB` bootstrap placement, and executable file-backed entry points.
   - M1B higher-half kernel transition (`0xFFFF_FFFF_8000_0000`), Malrynth-owned 4-level page tables, cross-alias physical-frame W^X enforcement, RAM-only direct map ([ADR-0006](docs/adr/ADR-0006-physical-direct-map-scope.md)), guarded kernel stacks, initial kernel heap (`alloc`), and explicit `WriteThrough` MMIO GOP diagnostic console.
   - M1C descriptor tables (`GDT`, 64-bit `TSS` with guarded `IST1` double-fault stack, 256-gate `IDT`), live `#BP` (`int3` → `iretq`) register-preservation self-test, recursive-fault containment, and deterministic exception diagnostics.
+  - M1D-local Local APIC bring-up, quarantined 8259A PIC, calibrated TSC/PIT/APIC timer, monotonic time, interrupt register-preservation checks, and clean unsupported-APIC refusal.
+  - M1E bounded ACPI RSDP/RSDT/XSDT/MADT validation and live read-only firmware-table discovery. I/O APIC routing remains deferred until the topology contract is extended.
   - Read-only host hardware inspector and isolated `mock://` GPT/FAT32 boot-media generator/verifier.
 - **QEMU-verified:** Deterministic 3x boot gate emitting `MALRYNTH_M1A_MEMORY_OK`, `MALRYNTH_M1B_VMEM_OK`, `MALRYNTH_M1C_EXCEPTIONS_OK`, and `MALRYNTH_M0_BOOT_OK` in order; panic-backtrace path; 10-case live CPU/memory fault suite (including `#DF` on `IST1` without triple fault); graphical GOP framebuffer rendering; and cross-path build reproducibility.
 - **Windows CI evidence:** GitHub Actions `Windows native M0` workflow passed on this candidate (formatting, Clippy, Rust unit tests, PE/ELF verification, and Python tooling suite); interactive validation on a local physical Windows workstation remains separate.
@@ -78,7 +80,7 @@ kernel entered successfully
 MALRYNTH_M0_BOOT_OK
 ```
 
-**Not implemented:** external interrupt routing and local APIC/timers (M1D), ACPI MADT parsing (M1E), SMP bring-up and `MALRYNTH_M1_BOOT_OK` (M1F), scheduling, user mode, processes, capabilities, IPC, drivers, filesystems, networking, general graphics, and every application. See the [roadmap](docs/roadmap/README.md).
+**Not implemented:** M1D I/O APIC external interrupt routing, SMP bring-up and `MALRYNTH_M1_BOOT_OK` (M1F), scheduling, user mode, processes, capabilities, IPC, drivers, filesystems, networking, general graphics, and every application. See the [roadmap](docs/roadmap/README.md).
 
 ## Quick start
 

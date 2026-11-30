@@ -39,6 +39,7 @@ raw = Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw).replace("\r", "")
 
 assert "MALRYNTH_M1D_LOCAL_TIMER_OK" in clean, "missing M1D local timer marker"
+assert "MALRYNTH_M1E_MADT_OK" in clean, "missing live M1E MADT marker"
 assert "MALRYNTH_M1_BOOT_OK" not in clean, "premature final M1 marker emitted before M1F!"
 assert "gpr15_irq_preserved=true" in clean, "missing 15-GPR interrupt preservation proof"
 assert "eoi_isr_clear=true" in clean, "missing EOI ISR clear proof"

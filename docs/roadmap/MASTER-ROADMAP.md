@@ -33,7 +33,7 @@ A date on unstarted kernel work is a guess presented as a plan. Every gate below
 
 ```
 H0  ████████████████████░  M0 complete · H0.5 architecture complete
-H1  █████░░░░░░░░░░░░░░░░  main: M1A integrated · branch: M1B + M1C QEMU-verified · next: M1D
+H1  ███████░░░░░░░░░░░░░  main: M1A integrated · branches: M1B + M1C + M1D-local + M1E parser QEMU-verified · next: M1D routing/M1F
 H2+ ░░░░░░░░░░░░░░░░░░░░
 ```
 

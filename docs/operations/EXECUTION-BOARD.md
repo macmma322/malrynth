@@ -1,9 +1,25 @@
 # Malrynth Living Execution Board
 
 **Status:** EXPERIMENTAL — active operational tracking record for the M1B/M1C integration,
-host tooling, and first physical boot readiness session.
+M1D-local and M1E continuation, host tooling, and first physical boot readiness session.
 
 ## Latest verified checkpoint
+
+- CI repair commit `2468c53` corrected `tools/check-fault-path` from index mode `100644` to
+  `100755` and added a bounded committed-entrypoint mode regression. Both GitHub Actions workflows
+  passed for that push (`46380578582`, `46380578673`).
+- Recovered M1D checkpoint `861618b` preserves the interrupted APIC, timer, exception-entry, and
+  ACPI parser work as an explicitly unfinished local commit on `/media/Data/Malrynth-M1D`.
+- M1D-local and live M1E evidence is verified on QEMU. The full `./tools/test --boots 3` gate
+  passed with 0 failures, including 40 kernel tests, three smoke boots, panic path, all ten M1C
+  fault cases, qemu64 and Haswell timer checks, unsupported-APIC refusal, and reproducibility.
+  Live MADT output reports one usable Local APIC, one I/O APIC, five source overrides, and one
+  Local APIC NMI. `MALRYNTH_M1_BOOT_OK` remains deferred to M1F.
+- Recovered host-tooling checkpoint `562467a` adds the ABI-aware manifest, matching artifact
+  verification, GPT/FAT32 image creation and validation, sanitized hardware profile, GUI self-test,
+  and the isolated stable-Rust ELF harness. Python tooling tests, GUI self-test, bootable-image
+  verification, QEMU boot from generated media, and the 2,000,000-input campaign passed with zero
+  crashes. The commit is pushed to PR #4 and its replacement CI runs are pending.
 
 - Integration branch `feature/m1c-hardware-readiness` (PR [#4](https://github.com/macmma322/malrynth/pull/4)) completed Phase A review fixes and Phase B independent architecture/security consolidation (owner `carbon-lead-20261130`).
 - **PR #4 review fixes verified:**
@@ -16,9 +32,17 @@ host tooling, and first physical boot readiness session.
   - `_start` clears `CR4.PGE` before loading bootstrap `CR3` to flush inherited UEFI global (`G=1`) TLB entries; `-sse` soft-float invariant enforced at compile time; segment validation rejects zero-sized `PT_LOAD`s, non-identity `< KERNEL_VIRT_BASE` segments, and nonlinear higher-half bootstrap deltas.
   - `TSS` wrapped in 128-byte-aligned `AlignedTss` (Intel SDM Vol. 3A §8.2.1 page-boundary + 16-byte alignment); `COM1` eliminates `static mut` `&mut` aliasing and verifies 16550A presence via `LCR` + `REG_SCRATCH` (`0x5A`/`0xA5`) so unpopulated/disabled bare-metal UART ports never hang before GOP output; `panic()` emits headline before stack-bounded `debug::capture()`.
   - `tools/check-fault-path` now asserts explicit fault-case entry, non-nested single fault count, exact `#PF` cause/access/mode + `CR2`, and `IST1` `handler_rsp` on `#DF`, and is wired directly into `./tools/test` alongside the 77-test Python tooling suite.
-- **Evidence completed at this checkpoint:** `./tools/test --boots 3` (adoption gate, linked-worktree regressions, boot-acceptance + interactive regressions, 77 Python tooling unit tests, `cargo fmt`, Clippy across all targets/features, ABI + loader + kernel unit tests, 3x QEMU `qemu64` boots, panic path, 10-case M1C fault suite, cross-path reproducible build), `Haswell` `4096 MiB` QEMU boot, `scan-secrets --worktree`, and `workflow polish-audit` — 0 failed tests, 0 unfinished files.
-- **Active task claim:** `phase-ab-m1c-consolidation` (`owner=carbon-lead-20261130`, `/media/Data/Malrynth-Integration`).
-- **Next exact action:** Execute Phase C isolated host-side ELF64 fuzzing campaign, then branch `feature/m1d-local-apic-time` in a dedicated worktree for M1D local APIC + monotonic timer while advancing Phase F/G/H host tooling and physical boot readiness.
+- **Evidence completed at this checkpoint:** `./tools/test --boots 3`, `./tools/check-m1d-timer`, the
+  direct double-fault reproduction, `python3 -m unittest discover -s tests/windows-tooling`,
+  `cargo test --offline --manifest-path tools/elf-fuzz/Cargo.toml`, `./tools/fuzz-elf --iterations
+  2000000 --json`, GUI self-test, GPT/FAT32 image verification, generated-media QEMU boot,
+  `scan-secrets --worktree`, and replacement GitHub CI runs for `2468c53` — all completed checks
+  passed. The `562467a` replacement CI runs were still in progress at this checkpoint.
+- **Active task claims:** existing `phase-cfg-host-tooling` and `phase-de-m1d-apic-time-acpi` claims
+  remain recorded with their original owners because no active process was found to justify recovery.
+- **Next exact action:** wait for the `562467a` CI runs, then keep M1D I/O APIC routing blocked behind
+  maintainer review of the live topology and continue physical boot packaging without experimental
+  M1D/M1E dependencies.
 
 ## Preserved repository baseline (verified 2026-11-29)
 
@@ -38,9 +62,9 @@ host tooling, and first physical boot readiness session.
 | **B. M1B memory-protection & pre-CR3 hardening** | Kernel & Hardware Engineer (Carbon High) | `phase-ab-m1c-consolidation` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase A, `06fb9ee` | Verified | Independent review passed (all HIGH/MED fixed) | Kernel tests + `qemu64`/`Haswell` 4 GiB QEMU green | ADR-0007 maintainer sign-off (marked PROPOSED) | Maintain frozen M1C baseline | `06fb9ee`, PR #4 |
 | **C. Stage-aware boot & fault acceptance** | QA & Systems Verification Engineer | `phase-ab-m1c-consolidation` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase B | Verified | Independent review passed | POSIX + 77 Python tests + 10-case fault CI gate green | Local physical Windows workstation unavailable | Verify GitHub Windows CI run on push | PR #4 |
 | **D. Framebuffer + M1B MMIO integration** | Platform & Kernel Engineer | `phase-ab-m1c-consolidation` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase B, `7de48ef` | Verified | Independent MMIO/cache-alias review passed | Live graphical 1280x800 screendump + PTY green | None | Preserve in M1D | `7de48ef`, PR #4 |
-| **E. Host ELF64 parser fuzzing** | QA & Security Verification Engineer | `phase-c-elf-fuzzing` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase B | Planned | Pending | 11 unit tests green; fuzz campaign next | `cargo-fuzz`/`clang` not installed (no unauthorized installs) | Build isolated stable-Rust host fuzz target & run campaign | PR #4 |
-| **F. USB Creator v2 (manifest, backend, GUI)** | Platform & Runtime Engineer | `phase-f-usb-creator` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase A, `f9b143d` | In progress | Pending | Mock GPT/FAT32 unit tests green | Physical disk writes unauthorized | Add ABI-checked manifest, backup GPT check, QEMU boot, safety backend & Tkinter GUI | `f9b143d`, PR #3 |
-| **G. Hardware Inspector v2 & Compatibility DB** | OS Services & Hardware Engineer | `phase-g-hardware-inspector` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase F | Planned | Pending | Read-only baseline tests green | Secondary Haswell PC offline | Expand CPU/APIC/TSC/UEFI/PCI/USB/IOMMU inspector, compat schema & laptop JSON | `1ec8b02` |
+| **E. Host ELF64 parser fuzzing** | QA & Security Verification Engineer | `phase-c-elf-fuzzing` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase B | Verified | Pending review | 4 harness tests + 2,000,000 deterministic inputs, 0 crashes | `cargo-fuzz`/`clang` not installed (no unauthorized installs) | Maintainer review of evidence; admit coverage-guided tooling only through capability policy | `562467a`, PR #4 |
+| **F. USB Creator v2 (manifest, backend, GUI)** | Platform & Runtime Engineer | `phase-f-usb-creator` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase A, `f9b143d` | Implemented | Pending review | GPT/FAT32 create+verify, ABI manifest, GUI self-test, generated-media QEMU boot | Physical disk writes unauthorized | Maintainer review; no physical formatting | `562467a`, PR #4 |
+| **G. Hardware Inspector v2 & Compatibility DB** | OS Services & Hardware Engineer | `phase-g-hardware-inspector` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phase F | Implemented | Pending review | Sanitized profile and compatibility schema tests green | Secondary Haswell PC offline | Extend only with read-only evidence when hardware is available | `562467a`, PR #4 |
 | **H. M1C exception handling & fault injection** | Kernel & Hardware Engineer | `phase-ab-m1c-consolidation` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phases B, C, D | Verified | Independent review (`eeefa968`) passed after fixes | 10-case live fault suite (`#PF`/`CR2`/`IST1`) in `./tools/test` green | None | Branch `feature/m1d-local-apic-time` from verified checkpoint | PR #4 |
-| **I. M1D local APIC + monotonic timer & M1E prep** | Kernel & Hardware Engineer (Carbon High) | `phase-d-m1d-apic-time` | `feature/m1d-local-apic-time` | `/media/Data/Malrynth-M1D` | Verified M1C checkpoint | Planned | Pending | Pending | M1E MADT required before I/O APIC routing | Create isolated M1D worktree, implement xAPIC + timer + monotonic clock + ACPI parser | — |
+| **I. M1D local APIC + monotonic timer & M1E prep** | Kernel & Hardware Engineer (Carbon High) | `phase-de-m1d-apic-time-acpi` | `feature/m1d-local-apic-time` | `/media/Data/Malrynth-M1D` | Verified M1C checkpoint | Verified local slice; M1E parser/live discovery implemented | Pending review | 40 kernel tests, 3x boots, 10-case fault suite, qemu64/Haswell timer matrix, unsupported-APIC negative, live MADT marker, reproducible build | M1D I/O APIC routing remains blocked on topology review; physical hardware pending | Review live topology contract, then implement bounded I/O APIC routing tests | `861618b` + local continuation |
 | **J. Physical boot package (i7-4790K / H81M / 1080 Ti)** | Lead Architect (Carbon High) | `phase-h-physical-boot` | `feature/m1c-hardware-readiness` | `/media/Data/Malrynth-Integration` | Phases F, G, H | Planned | Pending | Pending | Physical execution pending maintainer run on secondary PC | Generate reproducible boot image + manifest + hashes + bring-up/recovery runbook | — |

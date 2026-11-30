@@ -147,6 +147,18 @@ pub(crate) struct PreparedVirtualMemory {
     pub(crate) max_phys_bits: u8,
 }
 
+/// Returns the immutable M1A ownership map after [`initialize`] has completed.
+pub(crate) fn canonical_regions() -> &'static [CanonicalRegion] {
+    // SAFETY: `initialize` fills this fixed `.bss` array before publishing the prepared context,
+    // and the map is immutable for the remainder of the single-core boot path.
+    unsafe {
+        core::slice::from_raw_parts(
+            (&raw const CANONICAL_REGIONS).cast::<CanonicalRegion>(),
+            MAX_CANONICAL_REGIONS,
+        )
+    }
+}
+
 pub(crate) fn initialize(
     info: &BootInfo,
     boot_info_phys: u64,

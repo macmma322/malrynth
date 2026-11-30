@@ -1,8 +1,8 @@
 # Malrynth Interrupts, Local APIC, and Deterministic Time Architecture
 
-**Status:** EXPERIMENTAL — M1D Local APIC and monotonic time implemented and QEMU-verified on
-`feature/m1d-local-apic-time`; M1E pure ACPI/MADT parser foundation unit-tested on host;
-I/O APIC external device routing deferred until live M1E MADT integration; `MALRYNTH_M1_BOOT_OK`
+**Status:** EXPERIMENTAL — M1D Local APIC and monotonic time plus bounded live M1E ACPI/MADT
+discovery are implemented and QEMU-verified on `feature/m1d-local-apic-time`; I/O APIC external
+device routing remains deferred until its routing contract is validated; `MALRYNTH_M1_BOOT_OK`
 deferred until M1F SMP bring-up per [`docs/roadmap/M1.md`](../roadmap/M1.md).
 
 ## 1. Interrupt vector ownership (`0..=255`)
@@ -53,11 +53,11 @@ stack. Only Vector `8` (`#DF`) uses `IST1`; external interrupts execute on the a
 
 ## 4. Scope boundary (M1D vs M1E vs M1F)
 
-- **Delivered in this slice (`MALRYNTH_M1D_LOCAL_TIMER_OK`):** Local APIC bring-up, 8259A PIC
+- **Delivered in this slice (`MALRYNTH_M1D_LOCAL_TIMER_OK` and `MALRYNTH_M1E_MADT_OK`):** Local APIC bring-up, 8259A PIC
   quarantine, TSC + Local APIC timer calibration, lock-free monotonic clock, live timer interrupt
-  delivery + 15-GPR preservation + `EOI` `ISR=0` verification, and the pure `no_std` safe-Rust
-  ACPI RSDP/RSDT/XSDT/MADT parser foundation (`core/kernel/src/acpi.rs`).
-- **Deferred to M1E/M1D-routing:** Live firmware MADT traversal and I/O APIC + Interrupt Source
-  Override (`ISO`) programming (never hardcoded to QEMU assumptions).
+  delivery + 15-GPR preservation + `EOI` `ISR=0` verification, the pure `no_std` safe-Rust
+  ACPI RSDP/RSDT/XSDT/MADT parser, and bounded live read-only firmware-table discovery.
+- **Deferred to M1D-routing:** I/O APIC + Interrupt Source Override (`ISO`) programming (never
+  hardcoded to QEMU assumptions).
 - **Deferred to M1F:** Secondary CPU (`AP`) startup, per-CPU state, SMP spinlocks, and final
   `MALRYNTH_M1_BOOT_OK`.
