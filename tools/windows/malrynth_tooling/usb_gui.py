@@ -526,6 +526,24 @@ def run_gui_self_test(*, repo_root: Path | None = None) -> dict[str, object]:
         app = MalrynthUsbCreatorApp(root, repo_root=repo_root, show_dialogs=False)
         root.update_idletasks()
 
+        # Verify that the native Tk focus chain reaches the actionable controls. Tk/ttk
+        # supplies the visible focus indicator on Windows, so this check keeps keyboard
+        # traversal from regressing when the widget tree changes.
+        focus_targets: list[str] = []
+
+        def collect_focusable(widget) -> None:
+            for child in widget.winfo_children():
+                try:
+                    if str(child.cget("takefocus")) != "0":
+                        focus_targets.append(child.winfo_class())
+                except tk.TclError:
+                    pass
+                collect_focusable(child)
+
+        collect_focusable(root)
+        if not any(target in {"TButton", "TCheckbutton", "TRadiobutton", "TEntry"} for target in focus_targets):
+            raise AssertionError(f"keyboard focus chain did not reach actionable controls: {focus_targets!r}")
+
         phys_radio_state = str(app.physical_mode_radio.cget("state"))
         phys_btn_state = str(app.write_physical_button.cget("state"))
         badge_text = str(app.physical_lock_badge.cget("text"))
@@ -578,6 +596,7 @@ def run_gui_self_test(*, repo_root: Path | None = None) -> dict[str, object]:
             "physical_mode_disabled": True,
             "physical_write_disabled": True,
             "candidate_count": len(app.last_candidates),
+            "keyboard_focus_targets": focus_targets,
             "verified_layout": "gpt-fat32-esp",
             "boot_abi_version": 3,
         }

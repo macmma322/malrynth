@@ -5,6 +5,17 @@ M1D-local and M1E continuation, host tooling, and first physical boot readiness 
 
 ## Latest verified checkpoint
 
+- M1D I/O APIC routing was integrated on 2026-12-01 at `d03ea64`, `2a3efa9`, and `34059be`.
+  The merged-tree native gate reports one MADT-discovered controller, routed GSI 2 on vector
+  `0x31`, three delivered routed interrupts, EOI/ISR acknowledgement, and
+  `MALRYNTH_M1D_IOAPIC_OK` before `MALRYNTH_M1E_MADT_OK` on qemu64 and Haswell. The complete
+  Windows tooling suite now passes 85 tests. The Windows `qemu64,-apic` case remains an
+  explicit inconclusive pre-serial failure because QEMU 11.1 emits no refusal evidence.
+- The reconciled USB Creator GUI self-test passed on Windows with physical-write controls
+  disabled, GPT/FAT32 image creation and verification active, and keyboard-focus targets
+  present across the Tk widget tree. A native Windows startup screenshot and sanitized
+  hardware profile were captured as local session evidence.
+
 - Native Windows continuation evidence was collected on 2026-11-30 in `native Windows M1D worktree`.
   The doctor passed with Windows 11 Pro 26H2, QEMU 11.1.0, compatible OVMF, Rust 1.97.1,
   both required targets, and 24 logical CPUs. The native tooling suite ran 80 tests, the
@@ -78,5 +89,5 @@ M1D-local and M1E continuation, host tooling, and first physical boot readiness 
 | **F. USB Creator v2 (manifest, backend, GUI)** | Platform & Runtime Engineer | `phase-f-usb-creator` | `feature/m1c-hardware-readiness` | `integration worktree` | Phase A, `f9b143d` | Implemented | Pending review | GPT/FAT32 create+verify, ABI manifest, GUI self-test, generated-media QEMU boot | Physical disk writes unauthorized | Maintainer review; no physical formatting | `562467a`, PR #4 |
 | **G. Hardware Inspector v2 & Compatibility DB** | OS Services & Hardware Engineer | `phase-g-hardware-inspector` | `feature/m1c-hardware-readiness` | `integration worktree` | Phase F | Implemented | Pending review | Sanitized profile and compatibility schema tests green | Secondary Haswell PC offline | Extend only with read-only evidence when hardware is available | `562467a`, PR #4 |
 | **H. M1C exception handling & fault injection** | Kernel & Hardware Engineer | `phase-ab-m1c-consolidation` | `feature/m1c-hardware-readiness` | `integration worktree` | Phases B, C, D | Verified | Independent review (`eeefa968`) passed after fixes | 10-case live fault suite (`#PF`/`CR2`/`IST1`) in `./tools/test` green | None | Branch `feature/m1d-local-apic-time` from verified checkpoint | PR #4 |
-| **I. M1D local APIC + monotonic timer & M1E prep** | Kernel & Hardware Engineer (Carbon High) | `phase-de-m1d-apic-time-acpi` | `feature/m1d-local-apic-time` | `Linux M1D worktree` | Verified M1C checkpoint | Verified local slice; M1E parser/live discovery implemented | Pending review | 40 kernel tests, 3x boots, 10-case fault suite, qemu64/Haswell timer matrix, unsupported-APIC negative, live MADT marker, reproducible build | M1D I/O APIC routing remains blocked on topology review; physical hardware pending | Review live topology contract, then implement bounded I/O APIC routing tests | `861618b` + local continuation |
+| **I. M1D local/I/O APIC + monotonic time & M1E** | Kernel & Hardware Engineer | `phase-de-m1d-apic-time-acpi` | `feature/windows-native-m1d-gate` | `native Windows M1D worktree` | Reconciled M1C + M1D checkpoint | Local timer, bounded MADT discovery and routed IRQ slice implemented | Pending maintainer review | 40 kernel tests, 3x routed boots, 85 Windows tooling tests, qemu64/Haswell routed IRQ evidence, inconclusive APIC-negative case, reproducibility | Physical hardware pending; APIC-negative emulator refusal evidence unavailable on QEMU 11.1 | Resolve the Windows negative diagnostic gap or retain it as an explicit blocked acceptance item | `d03ea64`, `2a3efa9`, `34059be`, PR #5 |
 | **J. Physical boot package (i7-4790K / H81M / 1080 Ti)** | Lead Architect (Carbon High) | `phase-h-physical-boot` | `feature/m1c-hardware-readiness` | `integration worktree` | Phases F, G, H | Planned | Pending | Pending | Physical execution pending maintainer run on secondary PC | Generate reproducible boot image + manifest + hashes + bring-up/recovery runbook | — |

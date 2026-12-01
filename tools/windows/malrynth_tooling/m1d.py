@@ -1,4 +1,4 @@
-"""Native Windows validation for the bounded M1D local-APIC slice."""
+"""Native Windows validation for the bounded M1D local- and I/O-APIC slice."""
 
 from __future__ import annotations
 
