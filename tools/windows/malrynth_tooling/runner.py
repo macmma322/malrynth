@@ -28,6 +28,76 @@ _FAIL_LINE_RE = re.compile(r"^MALRYNTH_[A-Z0-9_]+_FAIL$")
 _PANIC_LINE_RE = re.compile(r"^(KERNEL PANIC|EXCEPTION FAULT)($|:|\s)")
 
 
+def _create_windows_kill_job(proc: subprocess.Popen[bytes]) -> int | None:
+    """Assign a child process to a Job Object that kills descendants on close."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class BasicLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_longlong),
+                ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_ulonglong), ("WriteOperationCount", ctypes.c_ulonglong),
+                        ("OtherOperationCount", ctypes.c_ulonglong), ("ReadTransferCount", ctypes.c_ulonglong),
+                        ("WriteTransferCount", ctypes.c_ulonglong), ("OtherTransferCount", ctypes.c_ulonglong)]
+
+        class ExtendedLimitInformation(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", BasicLimitInformation),
+                ("IoInfo", IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, wintypes.INT, ctypes.c_void_p, wintypes.DWORD]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = ExtendedLimitInformation()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job, 9, ctypes.byref(info), ctypes.sizeof(info)
+        ) or not kernel32.AssignProcessToJobObject(job, wintypes.HANDLE(proc._handle)):
+            kernel32.CloseHandle(job)
+            return None
+        return int(job)
+    except (AttributeError, OSError, TypeError):
+        return None
+
+
+def _close_windows_job(job_handle: int | None) -> None:
+    if not job_handle or sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle(job_handle)
+    except (AttributeError, OSError):
+        pass
+
+
 class BootRunnerResult:
     def __init__(
         self,
@@ -56,17 +126,41 @@ class BootRunnerResult:
 
 def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
     """Terminate a process and all descendants without invoking a command shell."""
+    job_handle = getattr(proc, "_malrynth_job_handle", None)
+    if job_handle:
+        _close_windows_job(job_handle)
+        proc._malrynth_job_handle = None
     if proc.poll() is not None:
         return
     if sys.platform == "win32":
         pid = int(proc.pid)
-        subprocess.run(
-            ["taskkill.exe", "/PID", str(pid), "/T", "/F"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-            timeout=10.0,
-        )
+        try:
+            subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    (
+                        "$root="
+                        + str(pid)
+                        + "; $ids=@($root); do { $children=@(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | "
+                        + "Where-Object { $ids -contains $_.ParentProcessId } | Select-Object -ExpandProperty ProcessId); "
+                        + "$new=$children | Where-Object { $ids -notcontains $_ }; $ids += $new } while ($new.Count -gt 0); "
+                        + "$ids | Sort-Object -Descending | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }"
+                    ),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+                timeout=2.0,
+            )
+        except subprocess.TimeoutExpired:
+            # Fall back to the direct process handle when a descendant tree is slow or
+            # partially unresponsive. Cleanup failure must not mask the boot result.
+            pass
+        if proc.poll() is None:
+            proc.kill()
     else:
         proc.terminate()
     try:
@@ -311,6 +405,7 @@ def _run_qemu_boot(
                 shell=False,
                 creationflags=creationflags,
             )
+            proc._malrynth_job_handle = _create_windows_kill_job(proc)
 
         terminal_reason = "timeout"
         try:
