@@ -1,0 +1,25 @@
+[package]
+name = "malrynth-elf-fuzz"
+description = "Isolated host-side deterministic and libFuzzer-ready ELF64 parser fuzz harness for malboot."
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.97.1"
+authors = ["Malrynth Project"]
+publish = false
+
+# Standalone workspace so host-side fuzzing stays isolated from the freestanding root workspace
+# (`core/abi`, `core/boot/uefi`, `core/kernel`) and never alters root Cargo.toml or Cargo.lock.
+[workspace]
+resolver = "3"
+
+[dependencies]
+malboot = { path = "../../core/boot/uefi" }
+malrynth-abi = { path = "../../core/abi" }
+
+[profile.dev]
+overflow-checks = true
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+overflow-checks = true

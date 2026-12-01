@@ -16,6 +16,8 @@ compile_error!(
 pub mod apic;
 /// M1C GDT, TSS (`IST1`), 256-entry IDT, exception entry stubs, and fault injection.
 pub mod exceptions;
+/// M1D MADT-derived I/O APIC routing and live routed-interrupt acceptance.
+pub mod ioapic;
 
 // Physical entry stub (`.text.boot`) + 9-page bootstrap table arena + 64 KiB dedicated
 // bootstrap stack (`.bss.boot`).

@@ -8,11 +8,25 @@ import subprocess
 from pathlib import Path
 
 from .config import MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
+from .locking import shared_build_lock
 from .util import format_fail, format_info, format_ok, format_warn
 from .verify import validate_kernel_elf, validate_loader_pe
 
 
 def build_image(
+    repo_root: Path | None = None,
+    debug: bool = False,
+    panic_test: bool = False,
+    esp_dir: Path | None = None,
+    cargo_target_dir: Path | None = None,
+) -> int:
+    """Build while serializing access to checkout-shared outputs."""
+    cfg = MalrynthConfig(repo_root)
+    with shared_build_lock(cfg.root):
+        return _build_image(cfg.root, debug, panic_test, esp_dir, cargo_target_dir)
+
+
+def _build_image(
     repo_root: Path | None = None,
     debug: bool = False,
     panic_test: bool = False,

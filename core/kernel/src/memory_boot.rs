@@ -7,6 +7,11 @@ use malrynth_abi::{
     BOOTSTRAP_IDENTITY_LIMIT, BootInfo, MAX_FIRMWARE_MEMORY_REGIONS, MAX_KERNEL_SEGMENTS,
     MemoryKind, MemoryRegion,
 };
+use malrynth_kernel::acpi::{
+    AcpiError, AcpiPhysicalReader, MAX_ACPI_TABLE_BYTES, MAX_MADT_IO_APICS, MadtTopology,
+    discover_madt_phys, parse_madt_bytes, parse_rsdp, read_validated_sdt,
+    validate_firmware_table_ownership,
+};
 use malrynth_kernel::framebuffer::{FramebufferError, MappedFramebuffer, ReservedFramebuffer};
 use malrynth_kernel::memory::{
     Accounting, AddressSpace, BitmapAllocator, CanonicalRegion, DOUBLE_FAULT_STACK_BASE,
@@ -66,6 +71,7 @@ pub(crate) enum BootMemoryError {
     MissingDirectMapForBootInfo,
     MissingWritableDirectMapForMetadata,
     OutOfFramesForStackOrHeap,
+    Acpi(AcpiError),
 }
 
 impl core::fmt::Display for BootMemoryError {
@@ -73,6 +79,7 @@ impl core::fmt::Display for BootMemoryError {
         match self {
             Self::Map(error) => write!(formatter, "map error: {error:?}"),
             Self::Paging(error) => write!(formatter, "paging error: {error:?}"),
+            Self::Acpi(error) => write!(formatter, "ACPI error: {error:?}"),
             other => write!(formatter, "{other:?}"),
         }
     }
@@ -90,6 +97,12 @@ impl From<PagingError> for BootMemoryError {
     }
 }
 
+impl From<AcpiError> for BootMemoryError {
+    fn from(error: AcpiError) -> Self {
+        Self::Acpi(error)
+    }
+}
+
 struct BootstrapFrameSource<'a, 'b> {
     allocator: &'a mut BitmapAllocator<'b>,
 }
@@ -101,6 +114,44 @@ impl FrameSource for BootstrapFrameSource<'_, '_> {
 }
 
 struct IdentityTableMemory;
+
+struct IdentityAcpiReader<'a> {
+    canonical: &'a [CanonicalRegion],
+}
+
+impl AcpiPhysicalReader for IdentityAcpiReader<'_> {
+    fn read_physical(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), AcpiError> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = phys_addr
+            .checked_add(dst.len() as u64)
+            .ok_or(AcpiError::InvalidPhysicalAddress)?;
+        if end > BOOTSTRAP_IDENTITY_LIMIT {
+            return Err(AcpiError::PhysicalReadFailed);
+        }
+        validate_firmware_table_ownership(phys_addr, dst.len() as u64, self.canonical)?;
+        // SAFETY: the bootstrap identity map covers the checked span, ownership validation
+        // accepted only firmware-reserved pages, and dst is a valid output slice.
+        unsafe {
+            core::ptr::copy_nonoverlapping(phys_addr as *const u8, dst.as_mut_ptr(), dst.len());
+        }
+        Ok(())
+    }
+}
+
+fn discover_boot_madt(
+    rsdp_phys: u64,
+    max_phys_bits: u8,
+    canonical: &[CanonicalRegion],
+) -> Result<MadtTopology, BootMemoryError> {
+    let reader = IdentityAcpiReader { canonical };
+    let rsdp = parse_rsdp(rsdp_phys, max_phys_bits, &reader)?;
+    let madt_phys = discover_madt_phys(&rsdp, max_phys_bits, &reader)?;
+    let mut scratch = [0u8; MAX_ACPI_TABLE_BYTES];
+    let (_, madt_bytes) = read_validated_sdt(madt_phys, max_phys_bits, &reader, &mut scratch)?;
+    Ok(parse_madt_bytes(madt_bytes, max_phys_bits)?)
+}
 
 // SAFETY: before switching `CR3` to the Malrynth-owned tables, `.text.boot` identity-maps
 // `0..4 GiB` and `BootstrapFrameSource` constrains every allocated page-table frame `< 4 GiB`.
@@ -140,6 +191,7 @@ pub(crate) struct PreparedVirtualMemory {
     pub(crate) direct_map: &'static DirectMapTable,
     pub(crate) framebuffer: Result<MappedFramebuffer, FramebufferError>,
     pub(crate) xapic_mmio_virt: Option<u64>,
+    pub(crate) io_apic_mmio_virt: [Option<u64>; MAX_MADT_IO_APICS],
     pub(crate) m1a_accounting: Accounting,
     pub(crate) m1b_accounting: Accounting,
     pub(crate) leaf_count: usize,
@@ -277,6 +329,26 @@ pub(crate) fn initialize(
 
     let (endpoints, canonical, alias_runs, direct_map) = early_buffers();
     let mut canonical_count = canonicalize(&raw[..raw_count], endpoints, canonical)?;
+
+    // Parse MADT before CR3 so every firmware-discovered I/O APIC page can be reserved from
+    // the RAM direct map and mapped through the explicit uncached MMIO window.
+    let boot_madt = discover_boot_madt(
+        info.acpi_rsdp_phys,
+        max_phys_bits,
+        &canonical[..canonical_count],
+    )?;
+    if raw_count + boot_madt.io_apics().len() > MAX_RAW_REGIONS {
+        return Err(BootMemoryError::BadRegionCount);
+    }
+    for io_apic in boot_madt.io_apics() {
+        raw[raw_count] = RawRegion {
+            start: io_apic.mmio_phys,
+            len: PAGE_SIZE,
+            kind: OwnershipKind::Reserved,
+        };
+        raw_count += 1;
+    }
+    canonical_count = canonicalize(&raw[..raw_count], endpoints, canonical)?;
     let managed_frames = canonical[..canonical_count]
         .iter()
         .filter(|region| region.kind == OwnershipKind::Usable)
@@ -554,6 +626,26 @@ pub(crate) fn initialize(
         None
     };
 
+    let mut io_apic_mmio_virt = [None; MAX_MADT_IO_APICS];
+    for (index, io_apic) in boot_madt.io_apics().iter().enumerate() {
+        let page_offset = (index as u64) + if xapic_phys.is_some() { 2 } else { 1 };
+        let virt_raw = MMIO_WINDOW_LIMIT
+            .checked_sub(PAGE_SIZE * page_offset)
+            .ok_or(PagingError::InvalidVirtualAddress)?;
+        let virt = VirtualAddress::new(virt_raw).ok_or(PagingError::InvalidVirtualAddress)?;
+        let mut frame_src = BootstrapFrameSource {
+            allocator: &mut allocator,
+        };
+        space.map_4k(
+            virt,
+            PhysicalAddress::new(io_apic.mmio_phys),
+            MappingPermissions::MmioUncached,
+            &mut frame_src,
+            &mut table_mem,
+        )?;
+        io_apic_mmio_virt[index] = Some(virt.as_u64());
+    }
+
     // 6. Audit all page-table invariants (hierarchical W^X, MAXPHYADDR, empty lower half, AND
     //    cross-alias physical-frame permissions & cache consistency) before CR3 switch.
     let leaf_count = space.audit_invariants_with_scratch(&table_mem, true, alias_runs)?;
@@ -574,6 +666,7 @@ pub(crate) fn initialize(
         direct_map,
         framebuffer,
         xapic_mmio_virt,
+        io_apic_mmio_virt,
         m1a_accounting: baseline,
         m1b_accounting,
         leaf_count,
