@@ -11,11 +11,13 @@ from pathlib import Path
 from .build import build_image
 from .config import EXPECTED_BOOT_STAGE, MalrynthConfig, TARGET_KERNEL, TARGET_LOADER
 from .doctor import run_doctor
+from .faults import check_fault_path
 from .hardware import compatibility_profile, inspect_hardware
 from .pe_diff import diff_pe
 from .pe_inspect import format_pe_report, inspect_pe
 from .panic import check_panic_path
 from .m1d import check_m1d
+from .repro import check_reproducible
 from .runner import run_qemu_boot
 from .usb import (
     create_mock_image,
@@ -104,6 +106,16 @@ def cmd_check_panic_path(args: argparse.Namespace) -> int:
 def cmd_m1d_check(args: argparse.Namespace) -> int:
     print(format_info("M1D local APIC, timer, and MADT matrix"))
     return check_m1d(timeout=args.timeout)
+
+
+def cmd_check_fault_path(args: argparse.Namespace) -> int:
+    print(format_info("M1C 10-case controlled-fault regression suite"))
+    return check_fault_path(timeout=args.timeout)
+
+
+def cmd_check_reproducible(args: argparse.Namespace) -> int:
+    print(format_info("Build reproducibility gate across differing directory lengths"))
+    return check_reproducible()
 
 
 def cmd_hardware_inspect(args: argparse.Namespace) -> int:
@@ -350,6 +362,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_m1d.add_argument("--timeout", type=float, default=45.0, help="Timeout per QEMU matrix case")
     p_m1d.set_defaults(func=cmd_m1d_check)
+
+    p_fault = subparsers.add_parser(
+        "check-fault-path",
+        help="Validate all 10 M1C controlled CPU exception/memory-protection fault cases",
+    )
+    p_fault.add_argument("--timeout", type=float, default=45.0, help="Timeout per fault boot case")
+    p_fault.set_defaults(func=cmd_check_fault_path)
+
+    p_repro = subparsers.add_parser(
+        "check-reproducible",
+        help="Verify byte-identical loader PE and kernel ELF builds across directory lengths",
+    )
+    p_repro.set_defaults(func=cmd_check_reproducible)
 
     p_hardware = subparsers.add_parser("hardware-inspect", help="Read-only host inventory and compatibility profile")
     p_hardware.add_argument("--json", action="store_true", help="Emit machine-readable JSON")

@@ -109,6 +109,7 @@ class BootRunnerResult:
         expected_stage: str = EXPECTED_BOOT_STAGE,
         stderr_output: str = "",
         process_exit_code: int | None = None,
+        debugcon_output: str = "",
     ) -> None:
         self.status = status
         self.serial_log_path = serial_log_path
@@ -118,6 +119,7 @@ class BootRunnerResult:
         self.expected_stage = expected_stage
         self.stderr_output = stderr_output
         self.process_exit_code = process_exit_code
+        self.debugcon_output = debugcon_output
 
     @property
     def is_success(self) -> bool:
@@ -276,6 +278,7 @@ def run_qemu_boot(
     smp: int = 1,
     drive_image: Path | None = None,
     screendump_path: Path | None = None,
+    capture_debugcon: bool = False,
 ) -> BootRunnerResult:
     """Run QEMU, locking a checkout's shared ESP while it is active."""
     cfg = MalrynthConfig(repo_root)
@@ -285,12 +288,12 @@ def run_qemu_boot(
             return _run_qemu_boot(
                 cfg.root, timeout, interactive, quiet, custom_command, serial_log_override,
                 temp_root, retain_run_dir, esp_dir_override, memory_mib, expected_stage,
-                cpu_model, smp, drive_image, screendump_path
+                cpu_model, smp, drive_image, screendump_path, capture_debugcon
             )
     return _run_qemu_boot(
         cfg.root, timeout, interactive, quiet, custom_command, serial_log_override,
         temp_root, retain_run_dir, esp_dir_override, memory_mib, expected_stage,
-        cpu_model, smp, drive_image, screendump_path
+        cpu_model, smp, drive_image, screendump_path, capture_debugcon
     )
 
 
@@ -310,6 +313,7 @@ def _run_qemu_boot(
     smp: int = 1,
     drive_image: Path | None = None,
     screendump_path: Path | None = None,
+    capture_debugcon: bool = False,
 ) -> BootRunnerResult:
     """Supervise QEMU until stage-configured markers, fault, process exit, cancellation, or timeout."""
     cfg = MalrynthConfig(repo_root)
@@ -326,6 +330,7 @@ def _run_qemu_boot(
     run_directory = Path(tempfile.mkdtemp(prefix="malrynth-qemu-", dir=parent))
     serial_log = serial_log_override or (run_directory / "serial.log")
     stderr_log = run_directory / "stderr.log"
+    debugcon_log = run_directory / "debugcon.log"
     serial_log.parent.mkdir(parents=True, exist_ok=True)
     serial_log.write_text("", encoding="utf-8")
 
@@ -379,6 +384,15 @@ def _run_qemu_boot(
                 "-no-reboot",
                 "-serial", f"file:{serial_log}",
             ]
+            if capture_debugcon:
+                qemu_args.extend(
+                    [
+                        "-debugcon",
+                        f"file:{debugcon_log}",
+                        "-global",
+                        "isa-debugcon.iobase=0x402",
+                    ]
+                )
             if screendump_path is not None:
                 with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
                     probe.bind(("127.0.0.1", 0))
@@ -441,6 +455,11 @@ def _run_qemu_boot(
             if stderr_log.is_file()
             else ""
         )
+        debugcon_output = (
+            debugcon_log.read_text(encoding="utf-8", errors="replace")
+            if debugcon_log.is_file()
+            else ""
+        )
         raw_output = (
             serial_log.read_text(encoding="utf-8", errors="replace")
             if serial_log.is_file()
@@ -496,6 +515,7 @@ def _run_qemu_boot(
             expected_stage,
             stderr_output,
             process_exit_code,
+            debugcon_output,
         )
     finally:
         if not retain_run_dir:

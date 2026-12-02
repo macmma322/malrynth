@@ -89,7 +89,7 @@ stage_required_markers() {
         M1A)       printf '%s\n%s\n' "${M1A_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
         M1B)       printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
         M1C)       printf '%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
-        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
+        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" "${M1E_MADT_OK_MARKER}" "${BOOT_OK_MARKER}" ;;
         *)         return 1 ;;
     esac
 }
@@ -101,7 +101,7 @@ stage_panic_prerequisite_markers() {
         M1A)       printf '%s\n' "${M1A_OK_MARKER}" ;;
         M1B)       printf '%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" ;;
         M1C)       printf '%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" ;;
-        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" ;;
+        M1D_LOCAL) printf '%s\n%s\n%s\n%s\n%s\n%s\n' "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" "${M1E_MADT_OK_MARKER}" ;;
         *)         return 1 ;;
     esac
 }

@@ -56,6 +56,7 @@ STAGE_REQUIRED_MARKERS: dict[str, tuple[str, ...]] = {
         M1C_OK_MARKER,
         M1D_LOCAL_OK_MARKER,
         M1D_IOAPIC_OK_MARKER,
+        M1E_MADT_OK_MARKER,
         BOOT_OK_MARKER,
     ),
 }
