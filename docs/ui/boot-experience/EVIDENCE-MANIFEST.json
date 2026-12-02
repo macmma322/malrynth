@@ -1,0 +1,340 @@
+{
+  "capturedAt": "2026-12-02T09:15:47.390Z",
+  "reproduceCommand": "node tools/boot-preview/capture_evidence.mjs <output-dir>",
+  "artifactPolicyNote": "Raw PNG/GIF binaries are stored locally outside Git per docs/operations/ARTIFACT-POLICY.md and reproduced deterministically via capture_evidence.mjs.",
+  "screenshotCount": 30,
+  "gifCount": 3,
+  "perfTelemetry": {
+    "environment": "Host Chromium Headless (Windows 11) \u2014 NOT native kernel performance",
+    "resolution": "1280x720",
+    "direction": "satin_reveal",
+    "framesMeasured": 60,
+    "minMs": 0.2,
+    "avgMs": 0.345,
+    "p95Ms": 0.5,
+    "maxMs": 0.6,
+    "domNodes": 62,
+    "layoutCountDelta": 1,
+    "recalcStyleCountDelta": 1,
+    "jsHeapUsedBytes": 14718840
+  },
+  "screenshots": [
+    {
+      "name": "00-studio-overview-1280x800",
+      "resolution": "1440x900",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 249265
+    },
+    {
+      "name": "01-dir-a-precision-assembly-mid",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 223786
+    },
+    {
+      "name": "02-dir-b-satin-reveal-primary-mid",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 227251
+    },
+    {
+      "name": "03-dir-c-minimal-signature",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 223439
+    },
+    {
+      "name": "04-mode-standard-normal-init",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 224323
+    },
+    {
+      "name": "05-mode-diagnostic-boot",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 103,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 88759
+    },
+    {
+      "name": "06-mode-accessible-boot",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 39,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 24432
+    },
+    {
+      "name": "07-theme-high-contrast-standard",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 27,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 18161
+    },
+    {
+      "name": "08-motion-static-mode",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 63,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 227599
+    },
+    {
+      "name": "09-scenario-a-fast-boot-ready",
+      "resolution": "1280x720",
+      "phase": "ready",
+      "domNodes": 65,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 227515
+    },
+    {
+      "name": "10-scenario-b-successful-startup",
+      "resolution": "1280x720",
+      "phase": "ready",
+      "domNodes": 64,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 225855
+    },
+    {
+      "name": "11-scenario-c-slow-init",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 224598
+    },
+    {
+      "name": "12-scenario-d-recoverable-warning",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 67,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 226679
+    },
+    {
+      "name": "13-scenario-e-unsupported-hardware",
+      "resolution": "1280x720",
+      "phase": "unsupported_hardware",
+      "domNodes": 44,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 57352
+    },
+    {
+      "name": "14-scenario-f-fatal-failure",
+      "resolution": "1280x720",
+      "phase": "failed",
+      "domNodes": 45,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 51974
+    },
+    {
+      "name": "15-scenario-g-kernel-panic",
+      "resolution": "1280x720",
+      "phase": "panicked",
+      "domNodes": 41,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 67174
+    },
+    {
+      "name": "16-scenario-h-recovery-en",
+      "resolution": "1280x720",
+      "phase": "recovery",
+      "domNodes": 76,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 81678
+    },
+    {
+      "name": "17-scenario-i-reduced-motion",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 224171
+    },
+    {
+      "name": "18-scenario-j-renderer-unavailable",
+      "resolution": "1280x720",
+      "phase": "ready",
+      "domNodes": 14,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 84344
+    },
+    {
+      "name": "19-bg-standard-boot",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 226565
+    },
+    {
+      "name": "20-bg-diagnostic-boot",
+      "resolution": "1280x720",
+      "phase": "initializing",
+      "domNodes": 103,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 94124
+    },
+    {
+      "name": "21-bg-kernel-panic",
+      "resolution": "1280x720",
+      "phase": "panicked",
+      "domNodes": 41,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 72812
+    },
+    {
+      "name": "22-bg-recovery",
+      "resolution": "1280x720",
+      "phase": "recovery",
+      "domNodes": 76,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 92396
+    },
+    {
+      "name": "23-res-640x480-standard",
+      "resolution": "640x480",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 94432
+    },
+    {
+      "name": "24-res-640x480-panic",
+      "resolution": "640x480",
+      "phase": "panicked",
+      "domNodes": 37,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": true,
+      "bytes": 43034
+    },
+    {
+      "name": "25-res-1920x1080-diagnostic",
+      "resolution": "1920x1080",
+      "phase": "initializing",
+      "domNodes": 120,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 152510
+    },
+    {
+      "name": "26-res-3840x2160-standard",
+      "resolution": "3840x2160",
+      "phase": "initializing",
+      "domNodes": 62,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 413743
+    },
+    {
+      "name": "27-res-2560x1080-ultrawide",
+      "resolution": "2560x1080",
+      "phase": "recovery",
+      "domNodes": 76,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 64676
+    },
+    {
+      "name": "28-res-1080x1920-portrait",
+      "resolution": "1080x1920",
+      "phase": "initializing",
+      "domNodes": 103,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": false,
+      "bytes": 67293
+    },
+    {
+      "name": "29-text-scale-150-bg",
+      "resolution": "1280x720",
+      "phase": "unsupported_hardware",
+      "domNodes": 44,
+      "handoffHoldMs": 0,
+      "horizOverflow": false,
+      "vertOverflow": true,
+      "bytes": 80869
+    }
+  ],
+  "animations": [
+    {
+      "name": "anim-dir-a-precision-assembly",
+      "frames": 31,
+      "bytes": 90581
+    },
+    {
+      "name": "anim-dir-b-satin-reveal-primary",
+      "frames": 36,
+      "bytes": 96087
+    },
+    {
+      "name": "anim-dir-c-minimal-signature",
+      "frames": 31,
+      "bytes": 84323
+    }
+  ]
+}

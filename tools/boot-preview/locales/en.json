@@ -1,0 +1,272 @@
+{
+  "meta": {
+    "locale": "en",
+    "name": "English",
+    "direction": "ltr"
+  },
+  "brand": {
+    "wordmark": "MALRYNTH",
+    "provisionalTag": "PROVISIONAL EMBLEM · AWAITING NEON MASTER",
+    "simulatedBadge": "SIMULATED PREVIEW · FUTURE MILESTONE",
+    "verifiedBadge": "KERNEL-ALIGNED · M1D CONTRACT"
+  },
+  "studio": {
+    "title": "Malrynth Boot & Recovery Preview Studio",
+    "subtitle": "Offline Host Preview · Renderer-Independent State Machine · Zero Kernel Changes",
+    "skipToDisplay": "Skip to simulated display",
+    "controlsHeading": "Preview Controls (Development Only)",
+    "controlsNotice": "Controls below operate strictly on this offline simulation. No host disks, firmware, or production kernel binaries are affected.",
+    "groupScenario": "Scenario & Playback",
+    "groupVisual": "Visual Direction & Mode",
+    "groupDisplay": "Display, Scale & Language",
+    "groupInject": "Runtime Injection & Diagnostics",
+    "labelScenario": "Scenario",
+    "labelDirection": "Animation Direction",
+    "labelMode": "Presentation Mode",
+    "labelTheme": "Contrast Theme",
+    "labelMotion": "Motion Policy",
+    "labelResolution": "Display Resolution",
+    "labelTextScale": "Text Scale",
+    "labelLanguage": "Language",
+    "labelSpeed": "Boot Duration Scale",
+    "btnReplay": "Replay",
+    "btnPause": "Pause",
+    "btnResume": "Resume",
+    "btnInjectWarning": "Inject Warning",
+    "btnInjectFatal": "Inject Fatal Failure",
+    "btnInjectUnsupported": "Inject Unsupported HW",
+    "btnInjectPanic": "Inject Kernel Panic",
+    "btnOpenRecovery": "Open Recovery Preview",
+    "btnToggleDiag": "Toggle Diagnostic Mode",
+    "btnCleanView": "Hide Studio Chrome",
+    "btnShowChrome": "Show Studio Controls",
+    "telemetryHeading": "Live State Telemetry",
+    "telemetryPhase": "Phase",
+    "telemetryElapsed": "Elapsed",
+    "telemetryEvents": "Events",
+    "telemetryHandoff": "Handoff Hold",
+    "telemetryOrigin": "Stage Source"
+  },
+  "directions": {
+    "precision_assembly": "Direction A · Precision Assembly",
+    "satin_reveal": "Direction B · Satin Reveal (Recommended)",
+    "minimal_signature": "Direction C · Minimal Signature"
+  },
+  "modes": {
+    "standard": "Standard",
+    "diagnostic": "Diagnostic",
+    "accessible": "Accessible"
+  },
+  "themes": {
+    "dark_graphite": "Matte Graphite (Default)",
+    "high_contrast": "High Contrast"
+  },
+  "motion": {
+    "normal": "Normal Motion",
+    "reduced": "Reduced Motion",
+    "static": "Static (No Animation)"
+  },
+  "speeds": {
+    "0.35": "Fast (0.35x)",
+    "1": "Normal (1.0x)",
+    "2.5": "Slow (2.5x)"
+  },
+  "scenarios": {
+    "A_fast_boot": "A · Extremely Fast Startup (110 ms)",
+    "B_normal_boot": "B · Normal Startup (M1D + Simulated Future)",
+    "C_slow_init": "C · Slow Initialization (Indeterminate Hold)",
+    "D_recoverable_warning": "D · Recoverable Warning (Continued Startup)",
+    "E_unsupported_hardware": "E · Unsupported Hardware (Missing Local APIC)",
+    "F_fatal_boot_failure": "F · Fatal Boot Failure (Memory Map / VMEM)",
+    "G_kernel_panic": "G · Kernel Panic (#PF Page Fault Exception)",
+    "H_recovery_mode": "H · Offline Recovery Experience (Simulated)",
+    "I_reduced_motion": "I · Reduced-Motion Startup",
+    "J_renderer_unavailable": "J · Renderer Unavailable (Serial Fallback)"
+  },
+  "phases": {
+    "firmware_handoff": "Firmware Handoff",
+    "initial_static": "Initial Static Presentation",
+    "initializing": "Initializing System",
+    "ready": "Ready for Handoff",
+    "recovery": "Recovery Environment",
+    "unsupported_hardware": "Unsupported Hardware",
+    "failed": "Startup Failed",
+    "panicked": "Kernel Panic"
+  },
+  "statusBadges": {
+    "ok": "OK",
+    "active": "ACTIVE",
+    "pending": "WAIT",
+    "skipped": "SKIP",
+    "warning": "WARN",
+    "failed": "FAIL",
+    "panic": "PANIC",
+    "locked": "LOCKED",
+    "simulated": "SIM",
+    "verified": "M1D"
+  },
+  "stages": {
+    "preparing_startup": "Preparing startup",
+    "initializing_memory": "Initializing memory",
+    "initializing_exceptions": "Initializing processor services",
+    "initializing_time": "Initializing monotonic time",
+    "initializing_interrupts": "Initializing interrupt services",
+    "preparing_devices": "Preparing device services",
+    "starting_services": "Starting system services",
+    "preparing_desktop": "Preparing the desktop"
+  },
+  "boot": {
+    "starting": "Starting Malrynth",
+    "firmwareNotice": "Transferring display ownership from UEFI GOP",
+    "staticNotice": "Static fallback active · no animation required",
+    "indeterminateLabel": "System initialization in progress",
+    "determinateLabel": "{completed} of {total} {unit} verified ({percent}%)",
+    "readyHeading": "Startup Complete — Immediate Handoff",
+    "readyDetail": "Control transferred to target with 0 ms artificial splash delay.",
+    "readyTargetKernel": "Target: Malrynth M1D Verified Kernel Idle (QEMU / Early Boot)",
+    "readyTargetDesktop": "Target: Simulated Future Desktop Session Handoff (M6 Target)",
+    "skippedAnimation": "Fast boot completed before animation finished; animation aborted cleanly.",
+    "warningBannerTitle": "Recoverable startup warning",
+    "warningBannerNote": "Startup continued with reduced optional functionality. Full evidence retained in diagnostics.",
+    "futureKeyHint": "Diagnostic mode toggle (future M4 input path; interactive in preview)",
+    "diagnosticTitle": "Startup Diagnostics",
+    "diagnosticStages": "Initialization Stages",
+    "diagnosticMetadata": "System & Contract Identity",
+    "diagnosticSerial": "Raw Diagnostic Output (Serial Mirror)",
+    "diagnosticWarnings": "Warnings & Anomalies",
+    "diagnosticHardware": "Hardware Qualification",
+    "metaKernel": "Kernel",
+    "metaBuild": "Build Identity",
+    "metaAbi": "Boot ABI",
+    "metaFramebuffer": "Framebuffer",
+    "metaMotion": "Motion State",
+    "metaRenderer": "Renderer",
+    "noWarnings": "No warnings or state anomalies recorded.",
+    "hwPass": "Qualified",
+    "hwFail": "Missing / Refused",
+    "hwSimulated": "Simulated check",
+    "hwItems": {
+      "uefi_gop": "UEFI GOP linear framebuffer (BGRX/RGBX)",
+      "paging_4level": "x86-64 4-level paging (LA57=0) + NX bit",
+      "lapic": "Local APIC + monotonic timer calibration",
+      "madt_ioapic": "ACPI MADT + I/O APIC routing table"
+    }
+  },
+  "errors": {
+    "unsupportedHeading": "Hardware Requirements Not Met",
+    "unsupportedLead": "Malrynth cannot safely continue startup on this system configuration.",
+    "unsupportedRequirementLabel": "Required capability",
+    "unsupportedGuidanceTitle": "Recommended next steps",
+    "unsupportedGuidance1": "Confirm this machine meets the Malrynth x86-64 reference hardware requirements (64-bit UEFI, NX bit, Local APIC).",
+    "unsupportedGuidance2": "Record the diagnostic identifier below before inspecting firmware documentation. Do not disable platform security features unless explicitly documented for diagnostics; firmware changes may not resolve missing silicon capabilities.",
+    "fatalHeading": "Malrynth Could Not Start",
+    "fatalLead": "A required startup stage failed and safe continuation is not possible.",
+    "fatalGuidanceTitle": "Available safe options",
+    "fatalGuidance1": "Review the technical diagnostic details below or capture serial console output.",
+    "fatalGuidance2": "Restart the system or enter the offline recovery preview to inspect boot records.",
+    "errorCodeLabel": "Error identifier",
+    "stageLabel": "Failed stage",
+    "buildLabel": "Build identity",
+    "evidenceLabel": "Technical evidence",
+    "toggleDetailsShow": "Show technical details",
+    "toggleDetailsHide": "Hide technical details",
+    "recoveryUnavailableNote": "Native on-device recovery tools are not yet implemented in the M1D kernel. Offline host recovery preview is available below for design inspection only.",
+    "openRecoveryBtn": "Inspect Recovery Preview (Simulated)",
+    "openDiagBtn": "View Full Diagnostics"
+  },
+  "panic": {
+    "barLabel": "MALRYNTH · FATAL SYSTEM ERROR",
+    "heading": "The System Halted to Protect Memory and Hardware Integrity",
+    "lead": "An unrecoverable kernel exception occurred. Normal startup rendering stopped immediately and diagnostic state was written to the serial console.",
+    "categoryLabel": "Failure category",
+    "codeLabel": "Kernel error code",
+    "stageLabel": "Boot stage",
+    "buildLabel": "Build identity",
+    "referenceLabel": "Diagnostic reference",
+    "faultAddressLabel": "Fault address (CR2)",
+    "guidanceHeading": "What you can do",
+    "guidanceBody": "Power-cycle or restart the machine. If this error repeats, share the diagnostic reference and serial log with Malrynth maintainers. No data was transmitted externally.",
+    "techHeading": "Technical Exception Details (Optional Expansion)",
+    "constraintsBadge": "Emergency renderer contract: 0 B heap · lock-free reentrancy guard · serial-first · no AI/network",
+    "nestedNotice": "Secondary nested fault detected ({count}); primary fault evidence preserved."
+  },
+  "recovery": {
+    "banner": "FUTURE-STATE OFFLINE RECOVERY PREVIEW · SIMULATED (M5 / H3 TARGET)",
+    "heading": "Malrynth Recovery",
+    "lead": "Choose a safe diagnostic or recovery action. Destructive options are never selected by default, operate strictly offline, and require explicit authorization.",
+    "safetyNote": "Offline only · Zero automatic data upload · Zero AI dependency · Security policies preserved",
+    "sectionSafe": "Safe & Diagnostic Actions",
+    "sectionProtected": "System State & Protected Actions",
+    "confirmHeading": "Explicit Authorization Required",
+    "confirmCancel": "Cancel (Keep Current State)",
+    "confirmProceed": "Simulate Authorized Action",
+    "simulationOutcome": "Simulated Outcome (No Host Changes)",
+    "badgeAvailable": "SIMULATED",
+    "badgeReadOnly": "READ-ONLY",
+    "badgeUnavailable": "UNAVAILABLE (M5)",
+    "actions": {
+      "continue_startup": {
+        "title": "Continue normal startup",
+        "desc": "Exit recovery and resume standard Malrynth startup sequence.",
+        "outcome": "Simulated: Resumed normal startup sequence from recovery handoff."
+      },
+      "restart": {
+        "title": "Restart system",
+        "desc": "Perform a clean simulated system reboot.",
+        "outcome": "Simulated: Clean ACPI/UEFI restart requested. No host reboot performed."
+      },
+      "view_diagnostics": {
+        "title": "View startup diagnostics",
+        "desc": "Inspect recorded boot stages, warnings, ABI version, and serial output.",
+        "outcome": "Opened live read-only diagnostic view for this session."
+      },
+      "reduced_boot": {
+        "title": "Boot using reduced functionality",
+        "desc": "Start with minimal verified services and static graphics (requires M5 service manager).",
+        "outcome": "Simulated (M5 target): Would pass reduced-services boot policy without weakening W^X or capability isolation."
+      },
+      "known_good": {
+        "title": "Select a previous known-good configuration",
+        "desc": "Boot an earlier verified system generation without touching personal files (requires M5).",
+        "outcome": "Simulated (M5 target): Displays verified immutable generations (Gen 14 [current], Gen 13 [known-good]). Personal data preserved."
+      },
+      "hardware_compat": {
+        "title": "Inspect hardware compatibility",
+        "desc": "View sanitized offline hardware qualification findings (aligned with Hardware Inspector v2).",
+        "outcome": "Read-only qualification report: x86-64 UEFI 64-bit [PASS], 4-level paging + NX [PASS], Local APIC + MADT [PASS], Physical bare-metal certification [PENDING]."
+      },
+      "update_history": {
+        "title": "Review update history",
+        "desc": "Inspect signed transactional update records offline (requires M5 package store).",
+        "outcome": "Simulated (M5 target): Transaction #14 — Kernel 0.0.1-dev ABI-V3 (verified signature, offline record)."
+      },
+      "verify_integrity": {
+        "title": "Verify system integrity",
+        "desc": "Check boot and system manifest digests offline using honest determinate progress.",
+        "outcome": "Simulated integrity verification completed: 64 of 64 manifest blocks verified with zero mismatches."
+      },
+      "restore_state": {
+        "title": "Restore a previous system state",
+        "desc": "Rolls back system partitions to a prior snapshot. Unavailable until M5 transactional storage exists; requires explicit confirmation.",
+        "outcome": "Blocked in R0: Native transactional rollback is not yet implemented (M5 target). No host storage touched."
+      },
+      "recovery_terminal": {
+        "title": "Access a recovery terminal",
+        "desc": "Launch a constrained local maintenance shell. Unavailable until M4 input drivers and M5 shell exist.",
+        "outcome": "Blocked in R0: Requires native keyboard driver (M4) and maintenance shell (M5)."
+      },
+      "shut_down": {
+        "title": "Shut down",
+        "desc": "Power off cleanly after flushing diagnostic records.",
+        "outcome": "Simulated: Clean system power-off requested. No host power state changed."
+      }
+    }
+  },
+  "fallback": {
+    "heading": "Graphical Renderer Unavailable — Diagnostic Serial Path Active",
+    "lead": "Boot correctness does not depend on graphical presentation. The kernel continues initialization and emits authoritative status to COM1 / UART.",
+    "reasonLabel": "Renderer status",
+    "contractNote": "Per Malrynth Boot Architecture, absence or failure of the GOP framebuffer never halts startup or hides failure diagnostics.",
+    "serialHeader": "COM1 115200 8N1 · Authoritative Kernel Boot Stream"
+  }
+}
