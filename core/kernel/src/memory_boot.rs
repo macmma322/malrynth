@@ -9,8 +9,8 @@ use malrynth_abi::{
 };
 use malrynth_kernel::acpi::{
     AcpiError, AcpiPhysicalReader, MAX_ACPI_TABLE_BYTES, MAX_MADT_IO_APICS, MadtTopology,
-    discover_madt_phys, parse_madt_bytes, parse_rsdp, read_validated_sdt,
-    validate_firmware_table_ownership,
+    discover_madt_phys_with_scratch, parse_madt_bytes, parse_rsdp, read_validated_sdt,
+    validate_firmware_table_ownership, validate_mmio_aperture_non_ram,
 };
 use malrynth_kernel::framebuffer::{FramebufferError, MappedFramebuffer, ReservedFramebuffer};
 use malrynth_kernel::memory::{
@@ -145,10 +145,13 @@ fn discover_boot_madt(
     max_phys_bits: u8,
     canonical: &[CanonicalRegion],
 ) -> Result<MadtTopology, BootMemoryError> {
+    if rsdp_phys == 0 {
+        return Err(AcpiError::InvalidPhysicalAddress.into());
+    }
     let reader = IdentityAcpiReader { canonical };
     let rsdp = parse_rsdp(rsdp_phys, max_phys_bits, &reader)?;
-    let madt_phys = discover_madt_phys(&rsdp, max_phys_bits, &reader)?;
     let mut scratch = [0u8; MAX_ACPI_TABLE_BYTES];
+    let madt_phys = discover_madt_phys_with_scratch(&rsdp, max_phys_bits, &reader, &mut scratch)?;
     let (_, madt_bytes) = read_validated_sdt(madt_phys, max_phys_bits, &reader, &mut scratch)?;
     Ok(parse_madt_bytes(madt_bytes, max_phys_bits)?)
 }
@@ -192,23 +195,12 @@ pub(crate) struct PreparedVirtualMemory {
     pub(crate) framebuffer: Result<MappedFramebuffer, FramebufferError>,
     pub(crate) xapic_mmio_virt: Option<u64>,
     pub(crate) io_apic_mmio_virt: [Option<u64>; MAX_MADT_IO_APICS],
+    pub(crate) boot_madt: MadtTopology,
     pub(crate) m1a_accounting: Accounting,
     pub(crate) m1b_accounting: Accounting,
     pub(crate) leaf_count: usize,
     pub(crate) segment_count: usize,
     pub(crate) max_phys_bits: u8,
-}
-
-/// Returns the immutable M1A ownership map after [`initialize`] has completed.
-pub(crate) fn canonical_regions() -> &'static [CanonicalRegion] {
-    // SAFETY: `initialize` fills this fixed `.bss` array before publishing the prepared context,
-    // and the map is immutable for the remainder of the single-core boot path.
-    unsafe {
-        core::slice::from_raw_parts(
-            (&raw const CANONICAL_REGIONS).cast::<CanonicalRegion>(),
-            MAX_CANONICAL_REGIONS,
-        )
-    }
 }
 
 pub(crate) fn initialize(
@@ -317,7 +309,41 @@ pub(crate) fn initialize(
         raw_count += 1;
     }
 
+    let (endpoints, canonical, alias_runs, direct_map) = early_buffers();
+    let mut canonical_count = canonicalize(&raw[..raw_count], endpoints, canonical)?;
+
+    // Parse MADT and validate both `IA32_APIC_BASE` and every MADT-reported I/O APIC MMIO page
+    // *before* inserting `Reserved` overrides so malformed firmware tables cannot reclassify RAM,
+    // `BootInfo`, `KernelImage`, or `Framebuffer` pages as uncached MMIO.
+    let boot_madt = discover_boot_madt(
+        info.acpi_rsdp_phys,
+        max_phys_bits,
+        &canonical[..canonical_count],
+    )?;
     let xapic_phys = crate::arch::x86_64::apic::probe_xapic_mmio_phys(max_phys_bits);
+    if let Some(apic_phys_base) = xapic_phys {
+        validate_mmio_aperture_non_ram(
+            apic_phys_base,
+            max_phys_bits,
+            &canonical[..canonical_count],
+        )?;
+    }
+    for io_apic in boot_madt.io_apics() {
+        validate_mmio_aperture_non_ram(
+            io_apic.mmio_phys,
+            max_phys_bits,
+            &canonical[..canonical_count],
+        )?;
+        if xapic_phys == Some(io_apic.mmio_phys) {
+            return Err(AcpiError::DuplicateOrConflictingEntry.into());
+        }
+    }
+
+    // Reserve slots for `xapic_phys` (0..=1), `boot_madt.io_apics()` (0..=8), AND `AllocatorMetadata` (+1).
+    let extra_regions = usize::from(xapic_phys.is_some()) + boot_madt.io_apics().len() + 1;
+    if raw_count + extra_regions > MAX_RAW_REGIONS {
+        return Err(BootMemoryError::BadRegionCount);
+    }
     if let Some(apic_phys_base) = xapic_phys {
         raw[raw_count] = RawRegion {
             start: apic_phys_base,
@@ -325,20 +351,6 @@ pub(crate) fn initialize(
             kind: OwnershipKind::Reserved,
         };
         raw_count += 1;
-    }
-
-    let (endpoints, canonical, alias_runs, direct_map) = early_buffers();
-    let mut canonical_count = canonicalize(&raw[..raw_count], endpoints, canonical)?;
-
-    // Parse MADT before CR3 so every firmware-discovered I/O APIC page can be reserved from
-    // the RAM direct map and mapped through the explicit uncached MMIO window.
-    let boot_madt = discover_boot_madt(
-        info.acpi_rsdp_phys,
-        max_phys_bits,
-        &canonical[..canonical_count],
-    )?;
-    if raw_count + boot_madt.io_apics().len() > MAX_RAW_REGIONS {
-        return Err(BootMemoryError::BadRegionCount);
     }
     for io_apic in boot_madt.io_apics() {
         raw[raw_count] = RawRegion {
@@ -667,6 +679,7 @@ pub(crate) fn initialize(
         framebuffer,
         xapic_mmio_virt,
         io_apic_mmio_virt,
+        boot_madt,
         m1a_accounting: baseline,
         m1b_accounting,
         leaf_count,

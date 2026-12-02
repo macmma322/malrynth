@@ -5,8 +5,8 @@ use super::{FrameRange, PAGE_SIZE, PhysicalAddress, PhysicalFrame};
 /// Maximum number of raw regions accepted by [`canonicalize`]: up to
 /// [`malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS`] (`512`) firmware descriptors plus synthetic
 /// kernel reservations (`frame 0`, `BootInfo`, `regions_phys`, `KernelImage`, `Framebuffer`,
-/// and `AllocatorMetadata`).
-pub const MAX_RAW_REGIONS: usize = malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS + 8;
+/// `xAPIC`, up to `8` `I/O APIC` pages, and `AllocatorMetadata`).
+pub const MAX_RAW_REGIONS: usize = malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS + 16;
 
 /// Kernel-owned classification of physical memory.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

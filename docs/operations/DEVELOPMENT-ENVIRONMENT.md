@@ -13,19 +13,51 @@ python tools/windows/malrynth.py build
 python tools/windows/malrynth.py test --boots 3
 ```
 
-The M1D continuation has a separate native matrix gate:
+The M1C/M1D/M1E qualification gates have dedicated native subcommands:
 
 ```powershell
+python tools/windows/malrynth.py check-fault-path
+python tools/windows/malrynth.py check-reproducible
 python tools/windows/malrynth.py m1d-check
 ```
 
-It boots qemu64 and Haswell with the M1D-local stage, validates calibrated timer and ordered
-live MADT markers, checks IRQ delivery, register preservation, EOI acknowledgement, routed
-I/O APIC delivery and positive monotonic time. The QEMU matrix currently uses the PIT calibration fallback when
-`invariant_tsc=false` and records the measured spread without asserting invariant-TSC
-stability. An APIC-disabled run must provide explicit kernel or emulator
-refusal evidence. A pre-serial timeout is reported as inconclusive and fails the gate. The
-gate does not claim physical hardware compatibility.
+`m1d-check` boots `qemu64` (1024 MiB) and `Haswell` (2048 MiB) with stage `M1D_LOCAL`, validates
+calibrated timer and ordered `MALRYNTH_M1D_LOCAL_TIMER_OK`, `MALRYNTH_M1D_IOAPIC_OK`,
+`MALRYNTH_M1E_MADT_OK`, and `MALRYNTH_M0_BOOT_OK` markers, checks IRQ delivery, 15-GPR
+preservation, EOI/ISR acknowledgement, routed I/O APIC delivery (`ISA IRQ0` → `GSI`), and
+positive monotonic time. When `invariant_tsc=false` under TCG, it enforces the bounded 8254 PIT
+Channel 2 calibration contract without claiming invariant-TSC stability.
+
+Negative APIC qualification (`-cpu qemu64,-apic`) uses explicit five-state classification:
+
+- `PASS` — guest reached the kernel and emitted `Validation(CpuLacksLocalApic)` + `MALRYNTH_M0_BOOT_FAIL` with zero faults/panics and zero synthetic markers.
+- `FAIL` — guest emitted prohibited success markers, panicked/faulted, or failed for the wrong reason.
+- `INCONCLUSIVE` — stop boundary or expected kernel refusal could not be established (e.g. empty serial timeout without firmware diagnostics).
+- `UNSUPPORTED ENVIRONMENT` — firmware halted before reaching UEFI boot manager/`malboot` (on QEMU 11.1's bundled `edk2-x86_64-code.fd`, OVMF SEC halts at `BaseXApicX2ApicLib.c:460 ASSERT ApicBaseMsr.Bits.EN != 0`, captured on `isa-debugcon` `0x402`).
+- `HARNESS ERROR` — QEMU/infrastructure crash (such as WHPX `kernel-irqchip=on` `0xC0000005` when `apic_state == NULL`).
+
+Only `PASS` exits zero on the hardware/VM negative gate; `UNSUPPORTED ENVIRONMENT`, `INCONCLUSIVE`,
+and `HARNESS ERROR` remain non-zero so CI never promotes an unreachable firmware state to a
+qualified kernel pass. A separate isolated `[SYNTHETIC]` `fault-test` run (`synthetic-no-apic`)
+proves kernel-side `CpuLacksLocalApic` refusal after `M1A..M1C` and is explicitly labelled
+synthetic. None of these QEMU checks claim physical bare-metal compatibility.
+
+### Boot-stage & diagnostic framebuffer contract (Argon UX handoff)
+
+1. **Ordered serial markers (`M1D_LOCAL`):** `MALRYNTH_M1A_MEMORY_OK` → `MALRYNTH_M1B_VMEM_OK` →
+   `MALRYNTH_M1C_EXCEPTIONS_OK` → `MALRYNTH_M1D_LOCAL_TIMER_OK` → `MALRYNTH_M1D_IOAPIC_OK` →
+   `MALRYNTH_M1E_MADT_OK` → `MALRYNTH_M0_BOOT_OK` (or `MALRYNTH_M0_BOOT_FAIL` on any fatal refusal,
+   unhandled CPU exception, or panic). `MALRYNTH_M1_BOOT_OK` remains reserved for M1F SMP.
+2. **GOP MMIO lifecycle:** Firmware GOP (`PixelFormat::Bgrx8888` or `Rgbx8888`, 32-bit linear,
+   preserving intra-page byte offset) is reserved as `OwnershipKind::Framebuffer`, excluded from
+   the WB RAM direct map, and mapped `WriteThrough` (`RW-`, `NX`) at `0xFFFF_E800_0000_0000` before
+   `CR3` switches. `publish_post_cr3_framebuffer` exposes it only *after* `CR3` and `IDT` activation;
+   headless or unsupported GOP configurations degrade cleanly to serial-only output.
+3. **Normal & fatal rendering:** Normal boot renders `DiagnosticSnapshot` via allocation-free
+   `render_boot_diagnostics` using the clean-room 8x8 bitmap font. Any post-`CR3` fatal refusal,
+   CPU exception (`FatalBannerInfo`: `title` + `detail`), or kernel panic (`render_panic_banner`)
+   acquires one-shot atomic ownership via `claim_fatal_framebuffer()` (`FB_FATAL_CLAIMED`) so
+   secondary faults can never re-enter framebuffer MMIO.
 
 The repository and build outputs remain path-independent: a particular drive letter, user
 profile, worktree name, Cargo home, or rustup home is never part of the compiler/linker

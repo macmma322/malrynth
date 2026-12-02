@@ -40,6 +40,19 @@ integers and checked via `TryFrom<u32>`, and the kernel refuses to run if placem
 `PT_LOAD` W^X segment descriptors fail validation. A mismatch here would otherwise produce a
 kernel interpreting arbitrary memory as structured data — a silent failure, which is the worst kind.
 
+**B4 — firmware ACPI/MADT & APIC MSR → kernel (M1D/M1E continuation).** Firmware tables remain
+untrusted for structural integrity even though compromised firmware (`THREAT-MODEL.md` T14) stays
+outside the TCB. *Validated now:* every `RSDP`/`RSDT`/`XSDT`/`MADT` byte is checked to reside inside
+`OwnershipKind::AcpiReclaimable` or `OwnershipKind::Reserved` (never allocatable RAM), bounded to
+`<= 4 KiB` per SDT, checksum-verified, and rejected on zero-length TLV entries, broadcast APIC IDs
+(`0xFF` / `u32::MAX`), contradictory overrides, or out-of-range `ISO` records. Before inserting
+`Reserved` MMIO overrides or mapping `MmioUncached` pages, `validate_mmio_aperture_non_ram` proves
+that neither `IA32_APIC_BASE` nor any MADT I/O APIC aperture overlaps RAM, `BootInfo`,
+`KernelImage`, `UefiRuntime`, or `Framebuffer`; `IA32_APIC_BASE` reserved bits are rejected;
+`IOAPICVER` bounds redirection entries to `1..=119` (rejecting floating `0xFFFF_FFFF` MMIO); and
+I/O APIC destinations are verified against usable MADT processors in unicast range `0..=254`.
+*Not validated:* cryptographic authenticity of firmware ACPI tables.
+
 ## Planned boundaries (not implemented)
 
 | Boundary | Crossing | Validation required |

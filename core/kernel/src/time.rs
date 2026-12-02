@@ -106,11 +106,22 @@ pub const fn decode_cpuid_15h_16h(
         if tsc_u128 < MIN_PLAUSIBLE_TSC_HZ as u128 || tsc_u128 > MAX_PLAUSIBLE_TSC_HZ as u128 {
             return None;
         }
-        // When `crystal_hz` is known and Local APIC uses divide-by-16, note that bus vs crystal
-        // may still differ on some SKUs, so LAPIC timer can be measured or derived if `crystal / 16`
-        // is validated separately; we return `None` for `lapic_timer_hz` here so LAPIC timer count
-        // is still directly measured or derived from hypervisor leaf.
-        return Some((CalibrationSource::Cpuid15hCrystal, tsc_u128 as u64, None));
+        // Per Intel SDM Vol. 3A §10.5.4, when `CPUID.15H:ECX` reports the nominal core crystal
+        // clock, the Local APIC timer runs at `crystal_hz / divider` (`16`). Callers still prefer
+        // direct PIT measurement when available and use `crystal_lapic` when legacy PIT is absent.
+        let raw_lapic = (crystal_hz as u64) / 16;
+        let crystal_lapic = if raw_lapic >= MIN_PLAUSIBLE_LAPIC_TIMER_HZ
+            && raw_lapic <= MAX_PLAUSIBLE_LAPIC_TIMER_HZ
+        {
+            Some(raw_lapic)
+        } else {
+            None
+        };
+        return Some((
+            CalibrationSource::Cpuid15hCrystal,
+            tsc_u128 as u64,
+            crystal_lapic,
+        ));
     }
     if let Some(mhz) = base_mhz_16h
         && mhz > 0
@@ -340,9 +351,10 @@ mod tests {
     #[test]
     fn cpuid_and_pit_calibration_helpers_reject_zero_and_compute_exact_rates() {
         assert_eq!(decode_cpuid_15h_16h(0, 100, 24_000_000, None), None);
-        let (src, hz, _) = decode_cpuid_15h_16h(2, 250, 24_000_000, None).unwrap();
+        let (src, hz, lapic_hz) = decode_cpuid_15h_16h(2, 250, 24_000_000, None).unwrap();
         assert_eq!(src, CalibrationSource::Cpuid15hCrystal);
         assert_eq!(hz, 3_000_000_000);
+        assert_eq!(lapic_hz, Some(1_500_000));
 
         let hv = decode_hypervisor_freq_leaf(3_600_000, 1_000_000, 16).unwrap();
         assert_eq!(hv.tsc_hz, Some(3_600_000_000));

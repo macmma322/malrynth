@@ -19,11 +19,24 @@ def build_image(
     panic_test: bool = False,
     esp_dir: Path | None = None,
     cargo_target_dir: Path | None = None,
+    fault_test_case: str | None = None,
 ) -> int:
     """Build while serializing access to checkout-shared outputs."""
     cfg = MalrynthConfig(repo_root)
+    isolated = (
+        esp_dir is not None
+        and cargo_target_dir is not None
+        and esp_dir.resolve() != cfg.esp_dir.resolve()
+        and cargo_target_dir.resolve() != cfg.cargo_target_dir.resolve()
+    )
+    if isolated:
+        return _build_image(
+            cfg.root, debug, panic_test, esp_dir, cargo_target_dir, fault_test_case
+        )
     with shared_build_lock(cfg.root):
-        return _build_image(cfg.root, debug, panic_test, esp_dir, cargo_target_dir)
+        return _build_image(
+            cfg.root, debug, panic_test, esp_dir, cargo_target_dir, fault_test_case
+        )
 
 
 def _build_image(
@@ -32,6 +45,7 @@ def _build_image(
     panic_test: bool = False,
     esp_dir: Path | None = None,
     cargo_target_dir: Path | None = None,
+    fault_test_case: str | None = None,
 ) -> int:
     """Build the Malrynth loader and kernel, and assemble the ESP directory."""
     cfg = MalrynthConfig(repo_root)
@@ -56,14 +70,26 @@ def _build_image(
         return res.returncode
 
     kernel_features: list[str] = []
+    feature_label = ""
+    if panic_test and fault_test_case is not None:
+        print(format_fail("panic_test and fault_test_case are mutually exclusive"))
+        return 1
     if panic_test:
         kernel_features = ["--features", "panic-test"]
+        feature_label = ", panic-test"
+    elif fault_test_case is not None:
+        kernel_features = ["--features", "fault-test"]
+        feature_label = f", fault-test={fault_test_case}"
 
-    print(format_info(f"building kernel ({TARGET_KERNEL}, {profile}{', panic-test' if panic_test else ''})"))
+    print(format_info(f"building kernel ({TARGET_KERNEL}, {profile}{feature_label})"))
     kernel_env = os.environ.copy()
     kernel_env["CARGO_ENCODED_RUSTFLAGS"] = cfg.kernel_encoded_rustflags
     kernel_env.pop("RUSTFLAGS", None)
     kernel_env["CARGO_TARGET_DIR"] = str(target_dir)
+    if fault_test_case is not None:
+        kernel_env["MALRYNTH_FAULT_CASE"] = fault_test_case
+    else:
+        kernel_env.pop("MALRYNTH_FAULT_CASE", None)
 
     res = subprocess.run(
         ["cargo", "build", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, *profile_flag, *kernel_features],
@@ -117,9 +143,12 @@ def _build_image(
     loader_size = dest_loader.stat().st_size
     kernel_size = dest_kernel.stat().st_size
 
-    # Size report
-    cfg.build_dir.mkdir(parents=True, exist_ok=True)
-    size_report = cfg.build_dir / "size-report.txt"
+    # Size report (kept inside the isolated destination parent when building run-scoped images)
+    if destination_esp == cfg.esp_dir.resolve():
+        cfg.build_dir.mkdir(parents=True, exist_ok=True)
+        size_report = cfg.build_dir / "size-report.txt"
+    else:
+        size_report = destination_esp.parent / "size-report.txt"
     size_report.write_text(
         f"loader_bytes={loader_size}\n"
         f"kernel_bytes={kernel_size}\n"

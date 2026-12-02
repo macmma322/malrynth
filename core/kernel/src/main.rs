@@ -1,5 +1,6 @@
 //! The Malrynth kernel — M1A physical ownership, M1B higher-half virtual memory, M1C CPU
-//! exception handling (`GDT` + `TSS/IST1` + `IDT`), and GOP MMIO console.
+//! exception handling (`GDT` + `TSS/IST1` + `IDT`), M1D Local APIC / monotonic time / MADT I/O
+//! APIC interrupt routing, M1E ACPI RSDP/RSDT/XSDT/MADT topology discovery, and GOP MMIO console.
 //!
 //! # Scope of the current stage
 //!
@@ -7,10 +8,14 @@
 //! owns physical frames. M1B transitions the kernel to the canonical higher half
 //! (`0xFFFF_FFFF_8000_0000`), constructs Malrynth-owned 4-level page tables with strict
 //! physical-frame W^X across all virtual aliases, guarded kernel stacks, a RAM-only physical
-//! direct map (ADR-0006), an explicitly mapped virtual MMIO GOP diagnostic console, and the
-//! initial kernel heap (`alloc`). M1C installs a Malrynth-owned GDT, 64-bit TSS with a
-//! dedicated guarded `IST1` double-fault stack, and 256-entry IDT with deterministic fault
-//! classification.
+//! direct map (ADR-0006), an explicitly mapped virtual MMIO GOP diagnostic console, uncached
+//! `MmioUncached` Local APIC and I/O APIC apertures, and the initial kernel heap (`alloc`).
+//! M1C installs a Malrynth-owned GDT, 64-bit TSS with a dedicated guarded `IST1` double-fault
+//! stack, and 256-entry IDT with deterministic fault classification. M1D quarantines the legacy
+//! 8259A PIC, initializes the Local APIC, calibrates the monotonic TSC clock and Local APIC
+//! timer, verifies 15-GPR interrupt preservation, and validates MADT-derived I/O APIC routing.
+//! M1E validates ACPI RSDP/RSDT/XSDT/MADT tables with fail-closed bounds, checksum, and
+//! non-RAM MMIO aperture ownership checks.
 
 #![no_std]
 #![no_main]
@@ -36,18 +41,13 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use malrynth_abi::{
     BOOTSTRAP_IDENTITY_LIMIT, BootInfo, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, PixelFormat,
 };
-use malrynth_kernel::acpi::{
-    AcpiError, AcpiPhysicalReader, MAX_ACPI_TABLE_BYTES, MadtTopology, discover_madt_phys,
-    parse_madt_bytes, parse_rsdp, read_validated_sdt, validate_firmware_table_ownership,
-};
 use malrynth_kernel::framebuffer::{
     DiagnosticSnapshot, FatalBannerInfo, MappedFramebuffer, MmioPixelSink, render_boot_diagnostics,
     render_fatal_banner, render_panic_banner,
 };
 use malrynth_kernel::memory::{
-    CanonicalRegion, DIRECT_MAP_BASE, DOUBLE_FAULT_STACK_BASE, DirectMapTable,
-    KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE, KernelHeap, MappingPermissions, PAGE_SIZE,
-    PhysicalAddress,
+    DIRECT_MAP_BASE, DOUBLE_FAULT_STACK_BASE, KERNEL_STACK_GUARD_SIZE, KERNEL_STACK_WINDOW_BASE,
+    KernelHeap, PhysicalAddress,
 };
 
 #[global_allocator]
@@ -103,77 +103,11 @@ fn publish_post_cr3_framebuffer(mapped: MappedFramebuffer) {
     FB_MMIO_READY.store(true, Ordering::Release);
 }
 
-struct LiveAcpiReader<'a> {
-    direct_map: &'a DirectMapTable,
-    canonical: &'a [CanonicalRegion],
-}
-
-impl AcpiPhysicalReader for LiveAcpiReader<'_> {
-    fn read_physical(&self, phys_addr: u64, dst: &mut [u8]) -> Result<(), AcpiError> {
-        if dst.is_empty() {
-            return Ok(());
-        }
-        validate_firmware_table_ownership(phys_addr, dst.len() as u64, self.canonical)?;
-
-        let mut copied = 0usize;
-        while copied < dst.len() {
-            let cursor = phys_addr
-                .checked_add(copied as u64)
-                .ok_or(AcpiError::InvalidPhysicalAddress)?;
-            let offset = (cursor % PAGE_SIZE) as usize;
-            let chunk_len = (PAGE_SIZE as usize - offset).min(dst.len() - copied);
-            let end = cursor
-                .checked_add(chunk_len as u64)
-                .ok_or(AcpiError::InvalidPhysicalAddress)?;
-            let Some(range) = self
-                .direct_map
-                .ranges()
-                .iter()
-                .find(|range| range.contains(cursor) && range.contains(end - 1))
-            else {
-                return Err(AcpiError::PhysicalReadFailed);
-            };
-            if range.perms != MappingPermissions::ReadOnly {
-                return Err(AcpiError::PhysicalReadFailed);
-            }
-            let virt = self
-                .direct_map
-                .phys_to_virt(PhysicalAddress::new(cursor))
-                .ok_or(AcpiError::PhysicalReadFailed)?
-                .as_u64();
-            // SAFETY: ownership validation accepted only firmware-reserved pages, the direct-map
-            // range is read-only and covers the complete chunk, and `dst` is a valid output slice.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    virt as *const u8,
-                    dst.as_mut_ptr().add(copied),
-                    chunk_len,
-                );
-            }
-            copied += chunk_len;
-        }
-        Ok(())
-    }
-}
-
-fn discover_live_madt(
-    rsdp_phys: u64,
-    max_phys_bits: u8,
-    direct_map: &DirectMapTable,
-) -> Result<MadtTopology, AcpiError> {
-    if rsdp_phys == 0 {
-        return Err(AcpiError::InvalidPhysicalAddress);
-    }
-    let canonical = memory_boot::canonical_regions();
-    let reader = LiveAcpiReader {
-        direct_map,
-        canonical,
-    };
-    let rsdp = parse_rsdp(rsdp_phys, max_phys_bits, &reader)?;
-    let madt_phys = discover_madt_phys(&rsdp, max_phys_bits, &reader)?;
-    let mut scratch = [0u8; MAX_ACPI_TABLE_BYTES];
-    let (_, madt_bytes) = read_validated_sdt(madt_phys, max_phys_bits, &reader, &mut scratch)?;
-    parse_madt_bytes(madt_bytes, max_phys_bits)
+/// Renders a fatal error banner on GOP MMIO (when active), emits [`BOOT_FAIL_MARKER`], and halts.
+fn fatal_post_cr3_halt(title: &str, detail: &str) -> ! {
+    try_render_fatal_banner(FatalBannerInfo { title, detail });
+    println!("{BOOT_FAIL_MARKER}");
+    halt_forever();
 }
 
 /// Claims exclusive one-shot fatal framebuffer access and returns the active [`MappedFramebuffer`]
@@ -537,8 +471,10 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         Ok(state) => state,
         Err(error) => {
             println!("FATAL: M1D local APIC / timer initialization failed: {error}");
-            println!("{BOOT_FAIL_MARKER}");
-            halt_forever();
+            fatal_post_cr3_halt(
+                "M1D LOCAL APIC / TIMER QUALIFICATION FAILED",
+                "UNSUPPORTED OR INVALID INTERRUPT/TIMER HARDWARE - SEE SERIAL",
+            );
         }
     };
 
@@ -549,8 +485,10 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
             .is_some()
     {
         println!("FATAL: Local APIC MMIO page exposed in RAM direct map");
-        println!("{BOOT_FAIL_MARKER}");
-        halt_forever();
+        fatal_post_cr3_halt(
+            "M1B/M1D DIRECT-MAP INVARIANT VIOLATION",
+            "LOCAL APIC MMIO PAGE EXPOSED IN WB RAM DIRECT MAP",
+        );
     }
 
     println!("M1D local APIC & monotonic time:");
@@ -572,7 +510,9 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
             );
         }
     }
-    println!("  vectors: pic8259=0x20..0x2f(masked) timer=0x30 error=0xfe spurious=0xff(no-EOI)");
+    println!(
+        "  vectors: pic8259=0x20..0x2f(masked) timer=0x30 ioapic=0x31 error=0xfe spurious=0xff(no-EOI)"
+    );
     println!(
         "  clock: source={} tsc_hz={:?} lapic_timer_hz={:?} invariant_tsc={} spread_ppm={}",
         m1d_time.calibration.source.as_str(),
@@ -589,29 +529,86 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     );
     println!("MALRYNTH_M1D_LOCAL_TIMER_OK");
 
-    let madt = match discover_live_madt(info.acpi_rsdp_phys, ctx.max_phys_bits, ctx.direct_map) {
-        Ok(topology) => topology,
-        Err(error) => {
-            println!("FATAL: live ACPI RSDP/RSDT/XSDT/MADT discovery failed: {error:?}");
-            println!("{BOOT_FAIL_MARKER}");
-            halt_forever();
+    // Verify post-CR3 ACPI & I/O APIC direct-map invariants against `ctx.boot_madt` (already
+    // validated pre-CR3 against `AcpiReclaimable | Reserved` firmware ownership without re-parsing
+    // tables that may reside in `EFI_ACPI_MEMORY_NVS`).
+    if ctx
+        .direct_map
+        .phys_to_virt_writable(PhysicalAddress::new(info.acpi_rsdp_phys))
+        .is_some()
+    {
+        println!("FATAL: ACPI RSDP page exposed as writable in RAM direct map");
+        fatal_post_cr3_halt(
+            "M1B/M1E DIRECT-MAP INVARIANT VIOLATION",
+            "ACPI RSDP PAGE EXPOSED AS WRITABLE IN DIRECT MAP",
+        );
+    }
+    if ctx
+        .direct_map
+        .phys_to_virt(PhysicalAddress::new(info.acpi_rsdp_phys))
+        .is_some()
+    {
+        let mut sig = [0u8; 8];
+        for (idx, slot) in sig.iter_mut().enumerate() {
+            let Some(byte_virt) = ctx
+                .direct_map
+                .phys_to_virt(PhysicalAddress::new(info.acpi_rsdp_phys + idx as u64))
+            else {
+                println!("FATAL: partial direct-map coverage across ACPI RSDP signature");
+                fatal_post_cr3_halt(
+                    "M1E ACPI DIRECT-MAP VERIFICATION FAILED",
+                    "PARTIAL DIRECT-MAP COVERAGE ACROSS ACPI RSDP SIGNATURE",
+                );
+            };
+            // SAFETY: `byte_virt` belongs to a validated `ReadOnly` (`R--`, `NX`) direct-map span.
+            *slot = unsafe { (byte_virt.as_u64() as *const u8).read_volatile() };
         }
-    };
+        if &sig != b"RSD PTR " {
+            println!("FATAL: post-CR3 read-only direct-map RSDP signature mismatch");
+            fatal_post_cr3_halt(
+                "M1E ACPI DIRECT-MAP VERIFICATION FAILED",
+                "POST-CR3 READ-ONLY RSDP SIGNATURE MISMATCH",
+            );
+        }
+    }
+
+    let madt = &ctx.boot_madt;
     if madt.local_apics().is_empty() {
-        println!("FATAL: live MADT contains no usable Local APIC entries");
-        println!("{BOOT_FAIL_MARKER}");
-        halt_forever();
+        println!("FATAL: MADT contains no usable Local APIC entries");
+        fatal_post_cr3_halt(
+            "M1E ACPI MADT TOPOLOGY REJECTED",
+            "MADT CONTAINS NO USABLE LOCAL APIC PROCESSOR ENTRIES",
+        );
     }
     if let malrynth_kernel::interrupts::ApicOperatingMode::XApicMmio { phys_base } = m1d_time.mode
         && madt.local_apic_phys != phys_base
     {
         println!(
-            "FATAL: live MADT Local APIC base {:#018x} disagrees with IA32_APIC_BASE {phys_base:#018x}",
+            "FATAL: MADT Local APIC base {:#018x} disagrees with IA32_APIC_BASE {phys_base:#018x}",
             madt.local_apic_phys
         );
-        println!("{BOOT_FAIL_MARKER}");
-        halt_forever();
+        fatal_post_cr3_halt(
+            "M1E ACPI MADT TOPOLOGY REJECTED",
+            "MADT LOCAL APIC BASE DISAGREES WITH IA32_APIC_BASE MSR",
+        );
     }
+    for io_apic in madt.io_apics() {
+        if ctx
+            .direct_map
+            .phys_to_virt(PhysicalAddress::new(io_apic.mmio_phys))
+            .is_some()
+        {
+            println!(
+                "FATAL: I/O APIC MMIO page {:#018x} exposed in RAM direct map",
+                io_apic.mmio_phys
+            );
+            fatal_post_cr3_halt(
+                "M1B/M1D DIRECT-MAP INVARIANT VIOLATION",
+                "IOAPIC MMIO PAGE EXPOSED IN WB RAM DIRECT MAP",
+            );
+        }
+    }
+
     println!("M1E ACPI MADT topology (validated, read-only firmware mapping):");
     println!(
         "  rsdp={:#018x} lapic={:#018x} legacy_pic={} local_apics={} io_apics={} source_overrides={} local_nmis={} skipped_unknown={}",
@@ -627,11 +624,13 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     // SAFETY: memory_boot mapped every MADT-discovered I/O APIC page as uncached MMIO before
     // CR3, the IDT and Local APIC are active, and the routing routine masks all other entries.
     if let Err(error) = unsafe {
-        arch::x86_64::ioapic::initialize_and_verify(&madt, ctx.io_apic_mmio_virt, m1d_time.apic_id)
+        arch::x86_64::ioapic::initialize_and_verify(madt, ctx.io_apic_mmio_virt, m1d_time.apic_id)
     } {
         println!("FATAL: M1D I/O APIC routing failed: {error}");
-        println!("{BOOT_FAIL_MARKER}");
-        halt_forever();
+        fatal_post_cr3_halt(
+            "M1D I/O APIC ROUTING QUALIFICATION FAILED",
+            "INVALID MADT GSI/IOAPIC TOPOLOGY OR ROUTED IRQ TIMEOUT - SEE SERIAL",
+        );
     }
     println!("MALRYNTH_M1D_IOAPIC_OK");
     println!("MALRYNTH_M1E_MADT_OK");
@@ -643,7 +642,7 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
             let snapshot = DiagnosticSnapshot {
                 version: VERSION,
                 build_identity: BUILD_IDENTITY,
-                stage: "M1D-LOCAL (VMEM + EXCEPTIONS + LAPIC + TIME)",
+                stage: "M1D + M1E (VMEM + EXC + LAPIC/IOAPIC + MADT)",
                 cpu_vendor: cpu.vendor_str(),
                 cpu_brand: cpu.brand_str(),
                 max_phys_bits: cpu.max_phys_bits,
@@ -659,13 +658,13 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
                 heap_used_bytes: heap_after.used_bytes,
                 fb_phys_base: mapped.base_phys(),
                 fb_virt_base: mapped.virt_base(),
-                exception_status: "ACTIVE (IDT 256 + LAPIC 0x30/0xFE/0xFF + TSC OK)",
+                exception_status: "ACTIVE (IDT 256 + LAPIC 0x30 + IOAPIC 0x31 + MADT OK)",
                 final_result: if cfg!(feature = "panic-test") {
                     "PANIC-TEST INJECTION NEXT"
                 } else if cfg!(feature = "fault-test") {
                     "FAULT-TEST INJECTION NEXT"
                 } else {
-                    "MALRYNTH_M0_BOOT_OK (M0 + M1A..M1D-LOCAL)"
+                    "MALRYNTH_M0_BOOT_OK (M0 + M1A..M1E)"
                 },
             };
             // SAFETY: `CR3` has switched to `ctx.pml4_phys`, where `mapped` was mapped `RW-` MMIO

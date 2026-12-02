@@ -64,7 +64,7 @@ for case_name in "${CASES[@]}"; do
         double-fault) expected_vector=8 ;;
     esac
     case_ok=1
-    for marker in "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${BOOT_FAIL_MARKER}"; do
+    for marker in "${M1A_OK_MARKER}" "${M1B_OK_MARKER}" "${M1C_OK_MARKER}" "${M1D_LOCAL_OK_MARKER}" "${M1D_IOAPIC_OK_MARKER}" "${M1E_MADT_OK_MARKER}" "${BOOT_FAIL_MARKER}"; do
         if grep -qxF "${marker}" <<< "${clean}"; then ok "${case_name}: ${marker}"; else fail "${case_name}: missing ${marker}"; case_ok=0; fi
     done
     if grep -qxF "fault-test: injecting case '${case_name}'" <<< "${clean}"; then

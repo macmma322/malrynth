@@ -296,6 +296,41 @@ pub fn validate_firmware_table_ownership(
     Err(AcpiError::NotFirmwareReservedMemory)
 }
 
+/// Verifies that a 4 KiB-aligned hardware MMIO aperture (`Local APIC` or `I/O APIC`) does not
+/// overlap any RAM, handoff, kernel, runtime, or framebuffer region in M1A's canonical map.
+///
+/// Legitimate x86-64 APIC/IOAPIC apertures either lie in an unmapped firmware hole outside the
+/// memory map or inside an `OwnershipKind::Reserved` descriptor (`EFI_MEMORY_MAPPED_IO` /
+/// `EFI_RESERVED_MEMORY_TYPE`). Rejecting RAM-backed kinds prevents malformed MADT tables from
+/// silently reclassifying RAM as uncached MMIO and corrupting memory via register writes.
+pub fn validate_mmio_aperture_non_ram(
+    phys_page: u64,
+    max_phys_bits: u8,
+    canonical: &[CanonicalRegion],
+) -> Result<(), AcpiError> {
+    if !(32..=ARCH_MAX_PHYS_BITS).contains(&max_phys_bits)
+        || phys_page == 0
+        || !phys_page.is_multiple_of(PAGE_SIZE)
+    {
+        return Err(AcpiError::InvalidApicAddress);
+    }
+    let phys_limit = 1u64 << max_phys_bits;
+    if phys_page
+        .checked_add(PAGE_SIZE)
+        .is_none_or(|end| end > phys_limit)
+    {
+        return Err(AcpiError::InvalidApicAddress);
+    }
+    let frame = PhysicalFrame::from_address(PhysicalAddress::new(phys_page))
+        .ok_or(AcpiError::InvalidApicAddress)?;
+    for region in canonical {
+        if region.frames.contains(frame) && region.kind != OwnershipKind::Reserved {
+            return Err(AcpiError::InvalidApicAddress);
+        }
+    }
+    Ok(())
+}
+
 /// Validates and parses an ACPI 1.0 or 2.0+ `RSDP` structure at `rsdp_phys`.
 pub fn parse_rsdp<R: AcpiPhysicalReader>(
     rsdp_phys: u64,
@@ -402,15 +437,27 @@ pub fn read_validated_sdt<'a, R: AcpiPhysicalReader>(
 }
 
 /// Traverses `XSDT` (preferred when present) or `RSDT` to locate the physical address of `"APIC"`
-/// (`MADT`), validating the root table checksum and inspecting candidate 4-byte signatures.
+/// (`MADT`), validating the root table checksum and rejecting contradictory duplicate `"APIC"`
+/// entries.
 pub fn discover_madt_phys<R: AcpiPhysicalReader>(
     rsdp: &ValidatedRsdp,
     max_phys_bits: u8,
     reader: &R,
 ) -> Result<u64, AcpiError> {
     let mut scratch = [0u8; MAX_ACPI_TABLE_BYTES];
+    discover_madt_phys_with_scratch(rsdp, max_phys_bits, reader, &mut scratch)
+}
+
+/// Traverses `XSDT` or `RSDT` using caller-supplied `scratch` storage so early boot only allocates
+/// a single 4 KiB SDT buffer on the kernel stack.
+pub fn discover_madt_phys_with_scratch<R: AcpiPhysicalReader>(
+    rsdp: &ValidatedRsdp,
+    max_phys_bits: u8,
+    reader: &R,
+    scratch: &mut [u8; MAX_ACPI_TABLE_BYTES],
+) -> Result<u64, AcpiError> {
     if let Some(xsdt_phys) = rsdp.xsdt_phys {
-        let (hdr, bytes) = read_validated_sdt(xsdt_phys, max_phys_bits, reader, &mut scratch)?;
+        let (hdr, bytes) = read_validated_sdt(xsdt_phys, max_phys_bits, reader, scratch)?;
         if hdr.signature != *b"XSDT" {
             return Err(AcpiError::BadSignature);
         }
@@ -418,6 +465,7 @@ pub fn discover_madt_phys<R: AcpiPhysicalReader>(
         if payload.is_empty() || !payload.len().is_multiple_of(8) {
             return Err(AcpiError::MalformedRootDirectory);
         }
+        let mut found: Option<u64> = None;
         for offset in (0..payload.len()).step_by(8) {
             let entry_phys = read_u64_le(payload, offset)?;
             if entry_phys == 0 {
@@ -427,14 +475,18 @@ pub fn discover_madt_phys<R: AcpiPhysicalReader>(
             let mut sig = [0u8; 4];
             reader.read_physical(entry_phys, &mut sig)?;
             if sig == *b"APIC" {
-                return Ok(entry_phys);
+                match found {
+                    None => found = Some(entry_phys),
+                    Some(prev) if prev == entry_phys => {}
+                    Some(_) => return Err(AcpiError::DuplicateOrConflictingEntry),
+                }
             }
         }
-        return Err(AcpiError::MadtNotFound);
+        return found.ok_or(AcpiError::MadtNotFound);
     }
 
     let rsdt_phys = u64::from(rsdp.rsdt_phys);
-    let (hdr, bytes) = read_validated_sdt(rsdt_phys, max_phys_bits, reader, &mut scratch)?;
+    let (hdr, bytes) = read_validated_sdt(rsdt_phys, max_phys_bits, reader, scratch)?;
     if hdr.signature != *b"RSDT" {
         return Err(AcpiError::BadSignature);
     }
@@ -442,6 +494,7 @@ pub fn discover_madt_phys<R: AcpiPhysicalReader>(
     if payload.is_empty() || !payload.len().is_multiple_of(4) {
         return Err(AcpiError::MalformedRootDirectory);
     }
+    let mut found: Option<u64> = None;
     for offset in (0..payload.len()).step_by(4) {
         let entry_phys = u64::from(read_u32_le(payload, offset)?);
         if entry_phys == 0 {
@@ -451,10 +504,14 @@ pub fn discover_madt_phys<R: AcpiPhysicalReader>(
         let mut sig = [0u8; 4];
         reader.read_physical(entry_phys, &mut sig)?;
         if sig == *b"APIC" {
-            return Ok(entry_phys);
+            match found {
+                None => found = Some(entry_phys),
+                Some(prev) if prev == entry_phys => {}
+                Some(_) => return Err(AcpiError::DuplicateOrConflictingEntry),
+            }
         }
     }
-    Err(AcpiError::MadtNotFound)
+    found.ok_or(AcpiError::MadtNotFound)
 }
 
 /// Parses and validates an in-memory `"APIC"` (`MADT`) table buffer.
@@ -494,6 +551,7 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
         skipped_unknown_records: 0,
     };
 
+    let mut saw_lapic_override: Option<u64> = None;
     let mut offset = MADT_MIN_LEN;
     while offset < data.len() {
         if data.len() - offset < 2 {
@@ -517,9 +575,16 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                 let lapic_flags = read_u32_le(rec, 4)?;
                 let usable = (lapic_flags & 0x3) != 0;
                 if usable {
+                    // 0xFF is the xAPIC physical broadcast ID and is invalid as an enabled Type 0
+                    // unicast APIC ID (ACPI §5.2.12.2 / Intel SDM Vol. 3A §10.4.6).
+                    if apic_id == 0xFF {
+                        return Err(AcpiError::InvalidApicAddress);
+                    }
                     if topo.local_apics[..topo.local_apic_count]
                         .iter()
-                        .any(|existing| existing.apic_id == apic_id)
+                        .any(|existing| {
+                            existing.apic_id == apic_id || existing.acpi_processor_uid == uid
+                        })
                     {
                         return Err(AcpiError::DuplicateOrConflictingEntry);
                     }
@@ -568,13 +633,16 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                 };
                 topo.io_apic_count += 1;
             }
-            // Type 2: Interrupt Source Override (10 bytes)
+            // Type 2: Interrupt Source Override (10 bytes; ACPI §5.2.12.5 defines only bus 0 = ISA 0..15)
             2 => {
                 if record_len != 10 {
                     return Err(AcpiError::MalformedMadtRecord);
                 }
                 let bus = rec[2];
                 let source_irq = rec[3];
+                if bus != 0 || source_irq >= 16 {
+                    return Err(AcpiError::MalformedMadtRecord);
+                }
                 let gsi = read_u32_le(rec, 4)?;
                 let inti_flags = read_u16_le(rec, 8)?;
                 let (polarity, trigger_mode) = decode_inti_flags(inti_flags)?;
@@ -615,23 +683,39 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                     return Err(AcpiError::MalformedMadtRecord);
                 }
                 let (polarity, trigger_mode) = decode_inti_flags(inti_flags)?;
-                if topo.local_nmi_count >= MAX_MADT_LOCAL_NMIS {
-                    return Err(AcpiError::CapacityExceeded);
-                }
-                topo.local_nmis[topo.local_nmi_count] = MadtLocalApicNmi {
+                let candidate = MadtLocalApicNmi {
                     acpi_processor_uid: uid,
                     lint_pin,
                     polarity,
                     trigger_mode,
                 };
-                topo.local_nmi_count += 1;
+                if let Some(existing) = topo.local_nmis[..topo.local_nmi_count]
+                    .iter()
+                    .find(|ex| ex.acpi_processor_uid == uid && ex.lint_pin == lint_pin)
+                {
+                    if *existing != candidate {
+                        return Err(AcpiError::DuplicateOrConflictingEntry);
+                    }
+                } else {
+                    if topo.local_nmi_count >= MAX_MADT_LOCAL_NMIS {
+                        return Err(AcpiError::CapacityExceeded);
+                    }
+                    topo.local_nmis[topo.local_nmi_count] = candidate;
+                    topo.local_nmi_count += 1;
+                }
             }
             // Type 5: Local APIC Address Override (12 bytes)
             5 => {
                 if record_len != 12 {
                     return Err(AcpiError::MalformedMadtRecord);
                 }
-                local_apic_phys = read_u64_le(rec, 4)?;
+                let override_phys = read_u64_le(rec, 4)?;
+                match saw_lapic_override {
+                    None => saw_lapic_override = Some(override_phys),
+                    Some(prev) if prev == override_phys => {}
+                    Some(_) => return Err(AcpiError::DuplicateOrConflictingEntry),
+                }
+                local_apic_phys = override_phys;
             }
             // Type 9: Processor Local x2APIC (16 bytes)
             9 => {
@@ -643,9 +727,14 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                 let uid = read_u32_le(rec, 12)?;
                 let usable = (lapic_flags & 0x3) != 0;
                 if usable {
+                    if apic_id == u32::MAX {
+                        return Err(AcpiError::InvalidApicAddress);
+                    }
                     if topo.local_apics[..topo.local_apic_count]
                         .iter()
-                        .any(|existing| existing.apic_id == apic_id)
+                        .any(|existing| {
+                            existing.apic_id == apic_id || existing.acpi_processor_uid == uid
+                        })
                     {
                         return Err(AcpiError::DuplicateOrConflictingEntry);
                     }
@@ -660,6 +749,19 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                     };
                     topo.local_apic_count += 1;
                 }
+            }
+            // Type 10: Local x2APIC NMI (12 bytes; ACPI §5.2.12.13)
+            10 => {
+                if record_len != 12 {
+                    return Err(AcpiError::MalformedMadtRecord);
+                }
+                let inti_flags = read_u16_le(rec, 2)?;
+                let lint_pin = rec[8];
+                if lint_pin > 1 {
+                    return Err(AcpiError::MalformedMadtRecord);
+                }
+                let _ = decode_inti_flags(inti_flags)?;
+                topo.skipped_unknown_records += 1;
             }
             _ => {
                 topo.skipped_unknown_records += 1;
@@ -676,6 +778,12 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
             .is_none_or(|end| end > phys_limit)
     {
         return Err(AcpiError::InvalidApicAddress);
+    }
+    if topo.io_apics[..topo.io_apic_count]
+        .iter()
+        .any(|io| io.mmio_phys == local_apic_phys)
+    {
+        return Err(AcpiError::DuplicateOrConflictingEntry);
     }
     topo.local_apic_phys = local_apic_phys;
 
@@ -985,5 +1093,131 @@ mod tests {
         let rsdp = parse_rsdp(0x7FE0_0000, 40, &mem).unwrap();
         assert_eq!(rsdp.xsdt_phys, None);
         assert_eq!(discover_madt_phys(&rsdp, 40, &mem), Ok(0x7FE0_2000));
+    }
+
+    #[test]
+    fn rejects_broadcast_apic_ids_conflicting_overrides_invalid_iso_and_ram_mmio() {
+        // Enabled Type 0 CPU with xAPIC broadcast ID 0xFF must fail closed.
+        let mut bcast_cpu = build_valid_madt();
+        bcast_cpu.extend_from_slice(&[0, 8, 9, 0xFF, 1, 0, 0, 0]);
+        seal_sdt_checksum(&mut bcast_cpu);
+        assert_eq!(
+            parse_madt_bytes(&bcast_cpu, 40),
+            Err(AcpiError::InvalidApicAddress)
+        );
+
+        // Enabled Type 9 x2APIC with 0xFFFF_FFFF ID must fail closed.
+        let mut x2_invalid = build_valid_madt();
+        let mut t9 = [0u8; 16];
+        t9[0] = 9;
+        t9[1] = 16;
+        t9[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        t9[8..12].copy_from_slice(&1u32.to_le_bytes());
+        t9[12..16].copy_from_slice(&99u32.to_le_bytes());
+        x2_invalid.extend_from_slice(&t9);
+        seal_sdt_checksum(&mut x2_invalid);
+        assert_eq!(
+            parse_madt_bytes(&x2_invalid, 40),
+            Err(AcpiError::InvalidApicAddress)
+        );
+
+        // Duplicate processor UID across distinct APIC IDs must fail closed.
+        let mut dup_uid = build_valid_madt();
+        dup_uid.extend_from_slice(&[0, 8, 0, 7, 1, 0, 0, 0]);
+        seal_sdt_checksum(&mut dup_uid);
+        assert_eq!(
+            parse_madt_bytes(&dup_uid, 40),
+            Err(AcpiError::DuplicateOrConflictingEntry)
+        );
+
+        // Contradictory Type 5 Local APIC Address Override entries must fail closed.
+        let mut conflict_t5 = build_valid_madt();
+        let mut ovr1 = [0u8; 12];
+        ovr1[0] = 5;
+        ovr1[1] = 12;
+        ovr1[4..12].copy_from_slice(&0xFEE0_0000u64.to_le_bytes());
+        let mut ovr2 = ovr1;
+        ovr2[4..12].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
+        conflict_t5.extend_from_slice(&ovr1);
+        conflict_t5.extend_from_slice(&ovr2);
+        seal_sdt_checksum(&mut conflict_t5);
+        assert_eq!(
+            parse_madt_bytes(&conflict_t5, 40),
+            Err(AcpiError::DuplicateOrConflictingEntry)
+        );
+
+        // Type 2 ISO with non-ISA bus or ISA source_irq >= 16 must fail closed.
+        let mut bad_bus_iso = build_valid_madt();
+        bad_bus_iso.extend_from_slice(&[2, 10, 1, 5, 5, 0, 0, 0, 5, 0]);
+        seal_sdt_checksum(&mut bad_bus_iso);
+        assert_eq!(
+            parse_madt_bytes(&bad_bus_iso, 40),
+            Err(AcpiError::MalformedMadtRecord)
+        );
+
+        let mut bad_irq_iso = build_valid_madt();
+        bad_irq_iso.extend_from_slice(&[2, 10, 0, 16, 16, 0, 0, 0, 5, 0]);
+        seal_sdt_checksum(&mut bad_irq_iso);
+        assert_eq!(
+            parse_madt_bytes(&bad_irq_iso, 40),
+            Err(AcpiError::MalformedMadtRecord)
+        );
+
+        // Conflicting Type 4 NMI on same `(uid, lint_pin)` must fail closed.
+        let mut conflict_nmi = build_valid_madt();
+        conflict_nmi.extend_from_slice(&[4, 6, 0xFF, 0x0F, 0x00, 1]);
+        seal_sdt_checksum(&mut conflict_nmi);
+        assert_eq!(
+            parse_madt_bytes(&conflict_nmi, 40),
+            Err(AcpiError::DuplicateOrConflictingEntry)
+        );
+
+        // I/O APIC MMIO colliding with Local APIC MMIO page must fail closed.
+        let mut lapic_collision = Vec::from([0u8; 44]);
+        lapic_collision[0..4].copy_from_slice(b"APIC");
+        lapic_collision[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        let mut io = [0u8; 12];
+        io[0] = 1;
+        io[1] = 12;
+        io[4..8].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        lapic_collision.extend_from_slice(&io);
+        seal_sdt_checksum(&mut lapic_collision);
+        assert_eq!(
+            parse_madt_bytes(&lapic_collision, 40),
+            Err(AcpiError::DuplicateOrConflictingEntry)
+        );
+
+        // MMIO aperture validation rejects Usable/AcpiReclaimable/KernelImage RAM and accepts
+        // Reserved or unmapped MMIO holes.
+        let canonical = [
+            CanonicalRegion {
+                frames: FrameRange::new(
+                    PhysicalFrame::from_number(0x100),
+                    PhysicalFrame::from_number(0x200),
+                )
+                .unwrap(),
+                kind: OwnershipKind::Usable,
+            },
+            CanonicalRegion {
+                frames: FrameRange::new(
+                    PhysicalFrame::from_number(0xFEC00),
+                    PhysicalFrame::from_number(0xFEC01),
+                )
+                .unwrap(),
+                kind: OwnershipKind::Reserved,
+            },
+        ];
+        assert_eq!(
+            validate_mmio_aperture_non_ram(0x0010_0000, 40, &canonical),
+            Err(AcpiError::InvalidApicAddress)
+        );
+        assert_eq!(
+            validate_mmio_aperture_non_ram(0xFEC0_0000, 40, &canonical),
+            Ok(())
+        );
+        assert_eq!(
+            validate_mmio_aperture_non_ram(0xFEE0_0000, 40, &canonical),
+            Ok(())
+        );
     }
 }

@@ -26,22 +26,24 @@ Linux is a development host, a compatibility target, and a source of architectur
 
 ---
 
-## Status: M1A integrated on `main`; M1B + M1C candidate verified in QEMU; M1D-local and M1E parser verified on continuation branches
+## Status: M1A integrated on `main`; M1B + M1C candidate verified in QEMU; M1D + M1E continuation verified on supported QEMU CPUs (negative OVMF/APIC boundary and bare-metal qualification open)
 
 Malrynth's status is tracked explicitly by evidence boundary rather than merged into a single claim:
 
 - **Integrated on `main`:** M0 UEFI boot handoff and M1A deterministic physical-memory ownership.
-- **Implemented on `feature/m1c-hardware-readiness` (PR #4, pending maintainer merge & [ADR-0007](docs/adr/ADR-0007-virtual-address-space-layout.md) sign-off):**
+- **Implemented on `feature/m1c-hardware-readiness` (PR #4, pending maintainer merge & [ADR-0007](docs/adr/ADR-0007-virtual-address-space-layout.md) sign-off) and M1D/M1E continuation branches:**
   - Boot ABI v3 (`BOOT_ABI_VERSION = 3`, `EXPERIMENTAL` pre-M3) with checked `u32` wire enum codes and raw header validation prior to forming `&BootInfo`.
   - Hardened `ET_EXEC` ELF64 loader (`malboot`) enforcing W^X segments, checked bounds/overlap arithmetic, `< 4 GiB` bootstrap placement, and executable file-backed entry points.
   - M1B higher-half kernel transition (`0xFFFF_FFFF_8000_0000`), Malrynth-owned 4-level page tables, cross-alias physical-frame W^X enforcement, RAM-only direct map ([ADR-0006](docs/adr/ADR-0006-physical-direct-map-scope.md)), guarded kernel stacks, initial kernel heap (`alloc`), and explicit `WriteThrough` MMIO GOP diagnostic console.
   - M1C descriptor tables (`GDT`, 64-bit `TSS` with guarded `IST1` double-fault stack, 256-gate `IDT`), live `#BP` (`int3` → `iretq`) register-preservation self-test, recursive-fault containment, and deterministic exception diagnostics.
-  - M1D-local Local APIC bring-up, quarantined 8259A PIC, calibrated TSC/PIT/APIC timer, monotonic time, interrupt register-preservation checks, and clean unsupported-APIC refusal.
-  - M1E bounded ACPI RSDP/RSDT/XSDT/MADT validation and live read-only firmware-table discovery. I/O APIC routing remains deferred until the topology contract is extended.
+  - M1D Local APIC bring-up (`IA32_APIC_BASE` reserved-bit & non-RAM aperture checks), quarantined 8259A PIC, calibrated TSC/PIT/APIC timer, lock-free monotonic time, 15-GPR interrupt preservation, and bounded MADT-derived I/O APIC routing (`ISA IRQ0` → `GSI`, vector `0x31`, unicast destination validation, masked teardown, and `ISR`/`ESR` verification).
+  - M1E bounded ACPI RSDP/RSDT/XSDT/MADT validation (`AcpiReclaimable | Reserved` firmware ownership, checksum/length/duplicate checks, non-RAM MMIO aperture enforcement, and conflict rejection).
   - Read-only host hardware inspector and isolated `mock://` GPT/FAT32 boot-media generator/verifier.
-- **QEMU-verified:** Deterministic 3x boot gate emitting `MALRYNTH_M1A_MEMORY_OK`, `MALRYNTH_M1B_VMEM_OK`, `MALRYNTH_M1C_EXCEPTIONS_OK`, and `MALRYNTH_M0_BOOT_OK` in order; panic-backtrace path; 10-case live CPU/memory fault suite (including `#DF` on `IST1` without triple fault); graphical GOP framebuffer rendering; and cross-path build reproducibility.
-- **Windows CI evidence:** GitHub Actions `Windows native M0` workflow passed on this candidate (formatting, Clippy, Rust unit tests, PE/ELF verification, and Python tooling suite); interactive validation on a local physical Windows workstation remains separate.
-- **Physical hardware verification:** **Not yet performed** (explicitly pending first bare-metal bring-up on the secondary test PC).
+- **QEMU-verified on Windows 11 (QEMU 11.1.0 TCG):** Deterministic 3x boot gate emitting `MALRYNTH_M1A_MEMORY_OK`, `MALRYNTH_M1B_VMEM_OK`, `MALRYNTH_M1C_EXCEPTIONS_OK`, `MALRYNTH_M1D_LOCAL_TIMER_OK`, `MALRYNTH_M1D_IOAPIC_OK`, `MALRYNTH_M1E_MADT_OK`, and `MALRYNTH_M0_BOOT_OK` in order (`qemu64` and `Haswell`); panic-backtrace + symbolizer path; all 10 live M1C CPU/memory fault cases (including `#DF` on `IST1`); isolated `[SYNTHETIC]` kernel-level `CpuLacksLocalApic` refusal check; and byte-identical cross-path build reproducibility.
+- **Open qualification boundaries:**
+  - On Windows QEMU 11.1 + bundled `edk2-x86_64-code.fd`, `-cpu qemu64,-apic` halts inside OVMF SEC (`BaseXApicX2ApicLib.c:460 ASSERT ApicBaseMsr.Bits.EN != 0`) before PEI/DXE/UEFI boot manager or `malboot`, and is classified honestly as `UNSUPPORTED ENVIRONMENT` (non-zero gate exit; never promoted to a kernel-refusal pass).
+  - Linux execution was not re-run in the Windows qualification session (historical Linux checks recorded in [DEVELOPMENT-ENVIRONMENT.md](docs/operations/DEVELOPMENT-ENVIRONMENT.md)).
+  - **Physical hardware verification:** **Not yet performed** (explicitly pending first bare-metal bring-up on the secondary test PC).
 
 Sample serial boot output on this M1C candidate (`./tools/run-qemu`):
 
@@ -80,7 +82,7 @@ kernel entered successfully
 MALRYNTH_M0_BOOT_OK
 ```
 
-**Not implemented:** M1D I/O APIC external interrupt routing, SMP bring-up and `MALRYNTH_M1_BOOT_OK` (M1F), scheduling, user mode, processes, capabilities, IPC, drivers, filesystems, networking, general graphics, and every application. See the [roadmap](docs/roadmap/README.md).
+**Not implemented:** General PCI/MSI/MSI-X device interrupt routing (M4), SMP bring-up and `MALRYNTH_M1_BOOT_OK` (M1F), scheduling, user mode, processes, capabilities, IPC, drivers, filesystems, networking, general graphics, and every application. See the [roadmap](docs/roadmap/README.md).
 
 ## Quick start
 
@@ -90,6 +92,9 @@ Native Windows (canonical/current development path):
 python tools/windows/malrynth.py doctor
 python tools/windows/malrynth.py build
 python tools/windows/malrynth.py test --boots 3
+python tools/windows/malrynth.py check-fault-path
+python tools/windows/malrynth.py check-reproducible
+python tools/windows/malrynth.py m1d-check
 ```
 
 Linux reference path:

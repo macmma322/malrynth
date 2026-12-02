@@ -5,6 +5,35 @@ M1D-local and M1E continuation, host tooling, and first physical boot readiness 
 
 ## Latest verified checkpoint
 
+- Independent M1D/M1E qualification audit and bounded hardening completed on 2026-12-02 on
+  `fix/m1d-qualification-audit` (`isolated M1D qualification worktree`, branched from `e2c6fe5`):
+  - **APIC-negative root cause proven:** On Windows 11 Pro 26H2 + QEMU 11.1.0 (`tcg` and
+    `whpx,kernel-irqchip=off`) + bundled `edk2-x86_64-code.fd`, `-cpu qemu64,-apic` halts
+    permanently at Stage 4 (OVMF SEC `BaseXApicX2ApicLib.c:460 ASSERT ApicBaseMsr.Bits.EN != 0`,
+    `RIP = 0xfffcc3d4` `CpuDeadLoop`) before PEI/DXE/UEFI BDS, `COM1`, `malboot`, or kernel entry;
+    with default `whpx` (`kernel-irqchip=on`), QEMU crashes before reset (`0xC0000005`). Removed
+    the unsafe `stderr` `"apic"` pass branch, added explicit 5-state classification (`PASS`,
+    `FAIL`, `INCONCLUSIVE`, `UNSUPPORTED ENVIRONMENT`, `HARNESS ERROR`), retained non-zero exit
+    on `UNSUPPORTED ENVIRONMENT`, and added an isolated `[SYNTHETIC]` `fault-test` kernel-refusal
+    check (`synthetic-no-apic`).
+  - **Bounded M1D/M1E kernel & harness fixes:** Validated `IA32_APIC_BASE` and MADT I/O APIC
+    apertures as non-RAM (`validate_mmio_aperture_non_ram`) *before* inserting `Reserved` overrides;
+    expanded `MAX_RAW_REGIONS` to `528` with `+1` `AllocatorMetadata` capacity check; bounded
+    `IOAPICVER` (`1..=119`, rejecting floating `0xFFFF_FFFF` MMIO), validated unicast MADT
+    destination APIC IDs (`0..=254`), masked unused LVT/IOAPIC entries with legal vector `0xFF`,
+    quiesced PIT Ch0 + IOAPIC entry on timeout, rejected level-triggered overrides on edge-only
+    PIT `IRQ0`, enforced `IA32_APIC_BASE` reserved-bit checks and mandatory `lapic_timer_hz`
+    live IRQ delivery, eliminated redundant post-`CR3` ACPI re-parsing (`EFI_ACPI_MEMORY_NVS`
+    hazard), added post-`CR3` IOAPIC direct-map exclusion + fatal GOP banners, enforced
+    `MALRYNTH_M1E_MADT_OK` in `STAGE_REQUIRED_MARKERS["M1D_LOCAL"]`, and added native Windows
+    `check-fault-path` and `check-reproducible` commands.
+  - **Windows qualification evidence:** `doctor` ready; `cargo fmt --check` and 5 `clippy -D warnings`
+    passes clean; `60` Rust unit tests (`6` ABI + `12` `malboot` + `42` kernel) + `4` `elf-fuzz`
+    unit tests + `93` Windows tooling unit tests passed; 3x smoke boots, panic/symbolizer path,
+    all 10 live M1C fault cases, byte-identical cross-path reproducibility, USB GUI self-test,
+    `check-adoption`, `scan-secrets --worktree`, `test-engineering-tools.sh`, and zero leaked QEMU
+    processes verified. Linux execution parity was not re-run on this Windows host; physical
+    bare-metal verification remains open.
 - M1D I/O APIC routing was integrated on 2026-12-01 at `d03ea64`, `2a3efa9`, and `34059be`.
   The merged-tree native gate reports one MADT-discovered controller, routed GSI 2 on vector
   `0x31`, three delivered routed interrupts, EOI/ISR acknowledgement, and
@@ -89,5 +118,5 @@ M1D-local and M1E continuation, host tooling, and first physical boot readiness 
 | **F. USB Creator v2 (manifest, backend, GUI)** | Platform & Runtime Engineer | `phase-f-usb-creator` | `feature/m1c-hardware-readiness` | `integration worktree` | Phase A, `f9b143d` | Implemented | Pending review | GPT/FAT32 create+verify, ABI manifest, GUI self-test, generated-media QEMU boot | Physical disk writes unauthorized | Maintainer review; no physical formatting | `562467a`, PR #4 |
 | **G. Hardware Inspector v2 & Compatibility DB** | OS Services & Hardware Engineer | `phase-g-hardware-inspector` | `feature/m1c-hardware-readiness` | `integration worktree` | Phase F | Implemented | Pending review | Sanitized profile and compatibility schema tests green | Secondary Haswell PC offline | Extend only with read-only evidence when hardware is available | `562467a`, PR #4 |
 | **H. M1C exception handling & fault injection** | Kernel & Hardware Engineer | `phase-ab-m1c-consolidation` | `feature/m1c-hardware-readiness` | `integration worktree` | Phases B, C, D | Verified | Independent review (`eeefa968`) passed after fixes | 10-case live fault suite (`#PF`/`CR2`/`IST1`) in `./tools/test` green | None | Branch `feature/m1d-local-apic-time` from verified checkpoint | PR #4 |
-| **I. M1D local/I/O APIC + monotonic time & M1E** | Kernel & Hardware Engineer | `phase-de-m1d-apic-time-acpi` | `feature/windows-native-m1d-gate` | `native Windows M1D worktree` | Reconciled M1C + M1D checkpoint | Local timer, bounded MADT discovery and routed IRQ slice implemented | Pending maintainer review | 40 kernel tests, 3x routed boots, 85 Windows tooling tests, qemu64/Haswell routed IRQ evidence, inconclusive APIC-negative case, reproducibility | Physical hardware pending; APIC-negative emulator refusal evidence unavailable on QEMU 11.1 | Resolve the Windows negative diagnostic gap or retain it as an explicit blocked acceptance item | `d03ea64`, `2a3efa9`, `34059be`, PR #5 |
+| **I. M1D local/I/O APIC + monotonic time & M1E** | Kernel & Hardware Engineer (Carbon High) | `m1d-carbon-qualification` (released on closeout) | `fix/m1d-qualification-audit` | `isolated M1D qualification worktree` | Reconciled PR #5 (`e2c6fe5`) | Hardened & QEMU-qualified on supported CPUs | Carbon independent audit complete; maintainer review required | 60 Rust + 93 Windows tooling + 4 fuzz tests, 3x boots, panic, 10-case M1C faults, `qemu64`/`Haswell` M1D/M1E PASS, `[SYNTHETIC]` no-APIC PASS, real `qemu64,-apic` `UNSUPPORTED ENVIRONMENT` (OVMF SEC assert), byte-reproducible | Maintainer decisions: ADR-0007 sign-off, OVMF SEC `qemu64,-apic` policy, PR #4/#5 merge order, Linux CI trigger scope, physical hardware test | Maintainer review of `fix/m1d-qualification-audit` and physical bare-metal qualification before M1F SMP | `e2c6fe5`, PR #5 |
 | **J. Physical boot package (i7-4790K / H81M / 1080 Ti)** | Lead Architect (Carbon High) | `phase-h-physical-boot` | `feature/m1c-hardware-readiness` | `integration worktree` | Phases F, G, H | Planned | Pending | Pending | Physical execution pending maintainer run on secondary PC | Generate reproducible boot image + manifest + hashes + bring-up/recovery runbook | — |

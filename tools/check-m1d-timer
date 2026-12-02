@@ -79,25 +79,31 @@ verify_supported_boot "Haswell" 2048
 
 # Negative hardware capability gate: `-cpu qemu64,-apic` must fail closed cleanly via CPUID
 # without panicking, `#GP` faulting, or emitting `MALRYNTH_M1D_LOCAL_TIMER_OK` / `MALRYNTH_M0_BOOT_OK`.
+# Empty timeouts or firmware stalls before guest serial initialization are classified INCONCLUSIVE
+# (never promoted to PASS).
 NO_APIC_LOG="${TEMP_DIR}/serial-no-apic.log"
 info "M1D unsupported-CPU negative check (-cpu qemu64,-apic)"
 if "${MALRYNTH_ROOT}/tools/run-qemu" --stage M1D_LOCAL --cpu "qemu64,-apic" \
     --serial-log "${NO_APIC_LOG}" --timeout 30 --quiet >/dev/null 2>&1
 then
-    fail "qemu64,-apic unexpectedly succeeded!"
+    fail "[FAIL] qemu64,-apic unexpectedly succeeded!"
     failures=$((failures + 1))
 else
     clean_noapic="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${NO_APIC_LOG}")"
     if grep -q "FATAL: M1D local APIC / timer initialization failed: Validation(CpuLacksLocalApic)" <<< "${clean_noapic}" \
         && grep -qxF "${BOOT_FAIL_MARKER}" <<< "${clean_noapic}" \
+        && ! grep -q "SYNTHETIC QUALIFICATION INJECTION:" <<< "${clean_noapic}" \
         && ! grep -q "EXCEPTION FAULT" <<< "${clean_noapic}" \
         && ! grep -q "KERNEL PANIC" <<< "${clean_noapic}" \
         && ! grep -qxF "${M1D_LOCAL_OK_MARKER}" <<< "${clean_noapic}" \
         && ! grep -qxF "${BOOT_OK_MARKER}" <<< "${clean_noapic}"
     then
-        ok "qemu64,-apic failed closed cleanly with CpuLacksLocalApic (zero faults/panics)"
+        ok "[PASS] qemu64,-apic failed closed cleanly with CpuLacksLocalApic (zero faults/panics)"
+    elif [[ -z "${clean_noapic//[[:space:]]/}" ]]; then
+        fail "[INCONCLUSIVE] qemu64,-apic produced zero guest serial output (firmware/VM boundary not reached)"
+        failures=$((failures + 1))
     else
-        fail "qemu64,-apic did not produce clean CpuLacksLocalApic refusal"
+        fail "[FAIL] qemu64,-apic did not produce clean CpuLacksLocalApic refusal"
         printf '%s\n' "${clean_noapic}" >&2
         failures=$((failures + 1))
     fi

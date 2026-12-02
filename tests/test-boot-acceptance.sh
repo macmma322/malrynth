@@ -45,6 +45,10 @@ assert_eq \
     "ok" \
     "complete M1D_LOCAL sequence"
 assert_eq \
+    "$(classify_boot_serial M1D_LOCAL $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M1D_LOCAL_TIMER_OK\nMALRYNTH_M1D_IOAPIC_OK\nMALRYNTH_M0_BOOT_OK\n')" \
+    "missing-stage-marker" \
+    "missing M1E_MADT_OK marker in M1D_LOCAL"
+assert_eq \
     "$(classify_boot_serial M1D_LOCAL $'MALRYNTH_M1A_MEMORY_OK\nMALRYNTH_M1B_VMEM_OK\nMALRYNTH_M1C_EXCEPTIONS_OK\nMALRYNTH_M0_BOOT_OK\n')" \
     "missing-stage-marker" \
     "missing M1D_LOCAL marker"

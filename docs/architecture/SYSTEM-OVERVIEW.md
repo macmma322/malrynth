@@ -1,10 +1,11 @@
 # Malrynth System Overview
 
 **Status:** PROPOSED (architecture). Integrated on `main` through M0 boot and M1A physical-memory
-ownership; M1B higher-half virtual memory, GOP MMIO diagnostics, M1C exception handling, M1D-local
-APIC/time, and bounded live M1E MADT discovery are implemented and QEMU-verified on continuation
-branches (pending maintainer merge and ADR-0007 sign-off); M1D I/O APIC routing, M1F, and higher
-milestones remain unimplemented.
+ownership; M1B higher-half virtual memory, GOP MMIO diagnostics, M1C exception handling, M1D
+Local APIC / monotonic time / bounded MADT I/O APIC routing, and M1E MADT discovery are implemented
+and QEMU-verified on supported profiles in continuation branches (pending maintainer merge,
+ADR-0007 sign-off, bare-metal verification, and M1F SMP); M1F and higher milestones remain
+unimplemented.
 
 ## What Malrynth is
 
@@ -82,9 +83,14 @@ Implemented and verified in QEMU on this branch:
 - M1C owned `GDT`, 64-bit `TSS` with guarded `IST1` double-fault stack, 256-entry `IDT`,
   `#BP` (`int3` → `iretq`) register-preservation self-test, and 10-case controlled CPU/memory
   fault diagnostics.
-- M1D-local Local APIC and monotonic-time checks, bounded live ACPI MADT discovery, deterministic
-  QEMU boot, panic-path, fault-suite, and reproducibility checks on Linux plus Windows GitHub
-  Actions CI build/tooling checks. Physical bare-metal verification remains pending.
+- M1D Local APIC, monotonic time, and bounded MADT-derived I/O APIC routing (`ISA IRQ0` → `GSI`,
+  vector `0x31`, unicast destination validation, masked cleanup, and `ISR`/`ESR` checks), plus
+  M1E validated ACPI RSDP/RSDT/XSDT/MADT discovery and non-RAM MMIO aperture enforcement.
+  Deterministic QEMU boot, panic-path, 10-case fault-suite, and reproducibility checks pass on
+  Windows QEMU 11.1 (`qemu64` and `Haswell`). End-to-end `-cpu qemu64,-apic` halts inside OVMF SEC
+  on QEMU 11.1's debug-asserted `edk2-x86_64-code.fd` (`UNSUPPORTED ENVIRONMENT`), while isolated
+  `[SYNTHETIC]` fault-test injection verifies kernel-side `CpuLacksLocalApic` refusal. Physical
+  bare-metal verification remains pending.
 
-Not implemented, and not pretended to be: M1D I/O APIC external interrupt routing, SMP (M1F), user mode, processes, scheduling, syscalls, capabilities,
+Not implemented, and not pretended to be: general PCI/MSI/MSI-X interrupt routing (M4), SMP (M1F), user mode, processes, scheduling, syscalls, capabilities,
 IPC, drivers, filesystems, networking, general graphics, and every application.

@@ -4,6 +4,7 @@
 //! Keeps vector ownership, EOI rules, spurious-vector invariants, and APIC MSR decoding in safe,
 //! host-tested Rust before `core/kernel/src/arch/x86_64/apic.rs` touches hardware registers.
 
+use crate::acpi::{MadtTopology, Polarity, TriggerMode};
 use crate::memory::ARCH_MAX_PHYS_BITS;
 
 /// Exclusive upper bound on architectural CPU exception vectors (`0..32`).
@@ -124,6 +125,8 @@ pub enum ApicValidationError {
     IllegalExtdWithoutGlobalEnable,
     /// Firmware set `EXTD=1` on a CPU that does not advertise `CPUID.01H:ECX.x2APIC`.
     X2ApicUnsupportedByCpu,
+    /// `IA32_APIC_BASE` sets architectural reserved bits (`[7:0]`, bit `9`, or `>= MAXPHYADDR`).
+    ReservedBitsSet,
     /// `IA32_APIC_BASE` physical base is zero or exceeds `1 << max_phys_bits`.
     InvalidMmioPhysicalBase,
 }
@@ -145,6 +148,14 @@ pub const fn validate_apic_base_msr(
     if max_phys_bits < 32 || max_phys_bits > ARCH_MAX_PHYS_BITS {
         return Err(ApicValidationError::InvalidMaxPhysBits);
     }
+    let phys_limit = 1u64 << max_phys_bits;
+    let valid_phys_mask = (phys_limit - 1) & !0xFFF;
+    let allowed_mask =
+        APIC_BASE_BSP | APIC_BASE_X2APIC_EXTD | APIC_BASE_GLOBAL_ENABLE | valid_phys_mask;
+    if (raw_msr & !allowed_mask) != 0 {
+        return Err(ApicValidationError::ReservedBitsSet);
+    }
+
     let is_bsp = (raw_msr & APIC_BASE_BSP) != 0;
     let extd = (raw_msr & APIC_BASE_X2APIC_EXTD) != 0;
     let en = (raw_msr & APIC_BASE_GLOBAL_ENABLE) != 0;
@@ -163,8 +174,7 @@ pub const fn validate_apic_base_msr(
         });
     }
 
-    let phys_base = raw_msr & APIC_BASE_ADDR_MASK;
-    let phys_limit = 1u64 << max_phys_bits;
+    let phys_base = raw_msr & valid_phys_mask;
     if phys_base == 0 {
         return Err(ApicValidationError::InvalidMmioPhysicalBase);
     }
@@ -204,7 +214,7 @@ pub enum InterruptDisposition {
     LocalApicError,
     /// Local APIC spurious interrupt (`0xFF`, **never** send `EOI`).
     LocalApicSpurious,
-    /// Unassigned external interrupt vector (`0x31..=0xFD`).
+    /// Unassigned external interrupt vector (`0x32..=0xFD`).
     UnassignedExternal(u8),
 }
 
@@ -235,11 +245,14 @@ impl InterruptDisposition {
     }
 
     /// Returns whether the Local APIC `EOI` register (`0x0B0`) should be written unconditionally
-    /// (`true` for known LAPIC-delivered vectors `Timer` and `Error`, `false` for `Spurious`,
-    /// `CpuException`, and `LegacyPicQuarantined`).
+    /// (`true` for known LAPIC-delivered vectors `Timer`, `IoApicRouted`, and `Error`, `false` for
+    /// `Spurious`, `CpuException`, and `LegacyPicQuarantined`).
     #[must_use]
     pub const fn requires_unconditional_lapic_eoi(self) -> bool {
-        matches!(self, Self::LocalApicTimer | Self::LocalApicError)
+        matches!(
+            self,
+            Self::LocalApicTimer | Self::IoApicRouted | Self::LocalApicError
+        )
     }
 }
 
@@ -299,6 +312,187 @@ pub const fn decode_lapic_version(raw_version: u32) -> (u8, u8) {
     (version, max_lvt)
 }
 
+/// First 32-bit redirection register index in an 82093AA-compatible I/O APIC (`IOREDTBL0` low).
+pub const IOAPIC_REDIR_BASE: u32 = 0x10;
+/// Maximum valid `max_redirection_entry` index in an 8-bit `IOREGSEL` space
+/// (`0x10 + 119 * 2 + 1 == 0xFE <= 0xFF`), preventing selector wraparound or reserved-bit writes
+/// when floating MMIO returns `0xFFFF_FFFF`.
+pub const IOAPIC_MAX_REDIR_ENTRY_INDEX: u32 = 119;
+/// I/O APIC redirection-entry bit 13: Active-Low pin polarity (`0` = Active-High).
+pub const IOAPIC_REDIR_POLARITY_LOW: u32 = 1 << 13;
+/// I/O APIC redirection-entry bit 15: Level-triggered mode (`0` = Edge-triggered).
+pub const IOAPIC_REDIR_TRIGGER_LEVEL: u32 = 1 << 15;
+/// I/O APIC redirection-entry bit 16: Masks interrupt delivery when set.
+pub const IOAPIC_REDIR_MASK: u32 = 1 << 16;
+
+/// Inclusive Global System Interrupt (`GSI`) span owned by one I/O APIC controller.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GsiRange {
+    /// First GSI handled by this controller.
+    pub start: u32,
+    /// Last GSI handled by this controller (inclusive).
+    pub end: u32,
+}
+
+/// Pure validation errors for MADT-derived I/O APIC controller capacity, GSI ranges, source
+/// overrides, and destination APIC IDs.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IoApicValidationError {
+    /// `IOAPICVER` returned floating MMIO (`0`/`0xFFFFFFFF`) or an invalid redirection count.
+    InvalidVersionOrCapacity,
+    /// Inclusive GSI ranges wrapped `u32`, were inverted, or overlapped across controllers.
+    OverlappingGsiRanges,
+    /// Destination APIC ID is not present as an enabled processor in `MadtTopology`.
+    DestinationNotInMadt,
+    /// Destination APIC ID exceeds the 8-bit unicast xAPIC physical destination field (`>= 0xFF`).
+    DestinationOutOfPhysicalRange,
+    /// A MADT Interrupt Source Override used a non-ISA bus or an out-of-range ISA IRQ (`>= 16`).
+    UnsupportedSourceOverride,
+    /// A MADT Interrupt Source Override or ISA IRQ mapped outside all discovered I/O APIC GSI spans.
+    OverrideOutsideGsiRanges,
+    /// An edge-only ISA timer source was overridden to level-triggered delivery without a level EOI handler.
+    UnsupportedLevelTriggeredTimerOverride,
+    /// Requested interrupt vector lies in the reserved CPU exception range (`< 32`).
+    IllegalInterruptVector,
+}
+
+/// Validates a raw 32-bit `IOAPICVER` register read, rejecting floating-bus `0xFFFF_FFFF` / `0`
+/// reads and bounding `max_redirection_entry` to `1..=119` so `0x10 + index * 2 + 1 <= 0xFF`.
+pub const fn decode_ioapic_version(raw_version: u32) -> Result<(u8, u32), IoApicValidationError> {
+    if raw_version == 0 || raw_version == u32::MAX || (raw_version & 0xFF) == 0xFF {
+        return Err(IoApicValidationError::InvalidVersionOrCapacity);
+    }
+    let version = (raw_version & 0xFF) as u8;
+    let max_entry = (raw_version >> 16) & 0xFF;
+    if max_entry == 0 || max_entry > IOAPIC_MAX_REDIR_ENTRY_INDEX {
+        return Err(IoApicValidationError::InvalidVersionOrCapacity);
+    }
+    Ok((version, max_entry))
+}
+
+/// Validates that all discovered I/O APIC inclusive GSI ranges are non-inverted and pairwise disjoint.
+pub fn validate_gsi_ranges(ranges: &[GsiRange]) -> Result<(), IoApicValidationError> {
+    for (index, range) in ranges.iter().enumerate() {
+        if range.end < range.start {
+            return Err(IoApicValidationError::OverlappingGsiRanges);
+        }
+        for other in &ranges[..index] {
+            if range.start <= other.end && other.start <= range.end {
+                return Err(IoApicValidationError::OverlappingGsiRanges);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `destination_apic_id` belongs to a usable processor in `topology` and fits in
+/// the 8-bit unicast physical destination field (`0..=254`, excluding `0xFF` broadcast).
+pub fn validate_ioapic_destination(
+    topology: &MadtTopology,
+    destination_apic_id: u32,
+) -> Result<u8, IoApicValidationError> {
+    if !topology
+        .local_apics()
+        .iter()
+        .any(|cpu| cpu.usable && cpu.apic_id == destination_apic_id)
+    {
+        return Err(IoApicValidationError::DestinationNotInMadt);
+    }
+    if destination_apic_id >= 0xFF {
+        return Err(IoApicValidationError::DestinationOutOfPhysicalRange);
+    }
+    Ok(destination_apic_id as u8)
+}
+
+/// Resolves an ISA IRQ (`0..=15`) through MADT Interrupt Source Overrides into
+/// `(controller_index, gsi, resolved_polarity, resolved_trigger)`, validating **every** override
+/// in `topology` against the discovered controller GSI ranges.
+pub fn resolve_isa_irq_route(
+    topology: &MadtTopology,
+    ranges: &[GsiRange],
+    source_irq: u8,
+    require_edge_trigger: bool,
+) -> Result<(usize, u32, Polarity, TriggerMode), IoApicValidationError> {
+    if source_irq >= 16 {
+        return Err(IoApicValidationError::UnsupportedSourceOverride);
+    }
+    if ranges.is_empty() {
+        return Err(IoApicValidationError::OverrideOutsideGsiRanges);
+    }
+
+    let mut matched: Option<(usize, u32, Polarity, TriggerMode)> = None;
+    for ovr in topology.source_overrides() {
+        if ovr.bus != 0 || ovr.source_irq >= 16 {
+            return Err(IoApicValidationError::UnsupportedSourceOverride);
+        }
+        let Some(ctrl_idx) = ranges
+            .iter()
+            .position(|r| ovr.gsi >= r.start && ovr.gsi <= r.end)
+        else {
+            return Err(IoApicValidationError::OverrideOutsideGsiRanges);
+        };
+        if ovr.source_irq == source_irq {
+            let pol = match ovr.polarity {
+                Polarity::BusDefault | Polarity::ActiveHigh => Polarity::ActiveHigh,
+                Polarity::ActiveLow => Polarity::ActiveLow,
+            };
+            let trig = match ovr.trigger_mode {
+                TriggerMode::BusDefault | TriggerMode::Edge => TriggerMode::Edge,
+                TriggerMode::Level => TriggerMode::Level,
+            };
+            matched = Some((ctrl_idx, ovr.gsi, pol, trig));
+        }
+    }
+
+    let (ctrl_idx, gsi, pol, trig) = if let Some(found) = matched {
+        found
+    } else {
+        let gsi = u32::from(source_irq);
+        let Some(ctrl_idx) = ranges.iter().position(|r| gsi >= r.start && gsi <= r.end) else {
+            return Err(IoApicValidationError::OverrideOutsideGsiRanges);
+        };
+        (ctrl_idx, gsi, Polarity::ActiveHigh, TriggerMode::Edge)
+    };
+
+    if require_edge_trigger && trig == TriggerMode::Level {
+        return Err(IoApicValidationError::UnsupportedLevelTriggeredTimerOverride);
+    }
+    Ok((ctrl_idx, gsi, pol, trig))
+}
+
+/// Encodes `(low, high)` 32-bit halves of a 64-bit I/O APIC redirection entry in physical fixed
+/// delivery mode, rejecting illegal vectors `< 32`.
+pub const fn encode_ioapic_redirection_entry(
+    vector: u8,
+    polarity: Polarity,
+    trigger: TriggerMode,
+    destination_apic_id: u8,
+    masked: bool,
+) -> Result<(u32, u32), IoApicValidationError> {
+    if vector < CPU_EXCEPTION_LIMIT || destination_apic_id == 0xFF {
+        return Err(IoApicValidationError::IllegalInterruptVector);
+    }
+    let mut low = vector as u32;
+    if matches!(polarity, Polarity::ActiveLow) {
+        low |= IOAPIC_REDIR_POLARITY_LOW;
+    }
+    if matches!(trigger, TriggerMode::Level) {
+        low |= IOAPIC_REDIR_TRIGGER_LEVEL;
+    }
+    if masked {
+        low |= IOAPIC_REDIR_MASK;
+    }
+    let high = (destination_apic_id as u32) << 24;
+    Ok((low, high))
+}
+
+/// Safe initial masked value for unused I/O APIC redirection entries (`MASK | 0xFF`, never illegal
+/// vector `0x00`).
+#[must_use]
+pub const fn encode_ioapic_masked_unused() -> (u32, u32) {
+    (IOAPIC_REDIR_MASK | (LAPIC_SPURIOUS_VECTOR as u32), 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,9 +550,27 @@ mod tests {
                 phys_base: 0xFED8_0000
             }
         );
-        // Address exceeding 36-bit MAXPHYADDR is rejected.
+        // Address exceeding 36-bit MAXPHYADDR sets reserved physical bits and is rejected.
         assert_eq!(
             validate_apic_base_msr(0x0010_0000_0900, true, false, 36),
+            Err(ApicValidationError::ReservedBitsSet)
+        );
+        // Reserved low bits [7:0], bit 9, or high bits [63:52] are rejected in both xAPIC and x2APIC.
+        assert_eq!(
+            validate_apic_base_msr(0xFEE0_0901, true, true, 40),
+            Err(ApicValidationError::ReservedBitsSet)
+        );
+        assert_eq!(
+            validate_apic_base_msr(0xFEE0_0B00, true, true, 40),
+            Err(ApicValidationError::ReservedBitsSet)
+        );
+        assert_eq!(
+            validate_apic_base_msr((1u64 << 52) | 0xFEE0_0D00, true, true, 40),
+            Err(ApicValidationError::ReservedBitsSet)
+        );
+        // Zero physical base in xAPIC mode is rejected.
+        assert_eq!(
+            validate_apic_base_msr(0x0000_0900, true, false, 40),
             Err(ApicValidationError::InvalidMmioPhysicalBase)
         );
         // Illegal EXTD=1 with EN=0 is rejected.
@@ -399,5 +611,109 @@ mod tests {
         assert_eq!(lapic_isr_offset_and_mask(0xFF), (0x170, 1 << 31));
         assert_eq!(xapic_offset_to_x2apic_msr(LAPIC_REG_EOI), Some(0x80B));
         assert_eq!(xapic_offset_to_x2apic_msr(0x0B4), None);
+    }
+
+    #[test]
+    fn ioapic_version_gsi_override_and_destination_validation_reject_hazards() {
+        use crate::acpi::parse_madt_bytes;
+        extern crate std;
+        use std::vec::Vec;
+
+        // Floating MMIO `0xFFFF_FFFF` and `0` must fail closed, never wrap 8-bit IOREGSEL!
+        assert_eq!(
+            decode_ioapic_version(0xFFFF_FFFF),
+            Err(IoApicValidationError::InvalidVersionOrCapacity)
+        );
+        assert_eq!(
+            decode_ioapic_version(0),
+            Err(IoApicValidationError::InvalidVersionOrCapacity)
+        );
+        assert_eq!(
+            decode_ioapic_version(0x0078_0020), // max_entry = 120 -> 0x10 + 241 = 0x101 > 0xFF
+            Err(IoApicValidationError::InvalidVersionOrCapacity)
+        );
+        assert_eq!(decode_ioapic_version(0x0017_0020), Ok((0x20, 23)));
+
+        // Overlapping vs adjacent GSI ranges.
+        assert_eq!(
+            validate_gsi_ranges(&[
+                GsiRange { start: 0, end: 23 },
+                GsiRange { start: 23, end: 47 },
+            ]),
+            Err(IoApicValidationError::OverlappingGsiRanges)
+        );
+        assert_eq!(
+            validate_gsi_ranges(&[
+                GsiRange { start: 0, end: 23 },
+                GsiRange { start: 24, end: 47 },
+            ]),
+            Ok(())
+        );
+
+        // Build a synthetic MADT with BSP x2APIC ID 0x102 and IRQ0 -> GSI 2 + IRQ9 -> GSI 9 (Level).
+        let mut madt = Vec::from([0u8; 44]);
+        madt[0..4].copy_from_slice(b"APIC");
+        madt[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        // Type 0: CPU0 APIC ID 0
+        madt.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        // Type 9: CPU1 x2APIC ID 0x102 (258)
+        let mut t9 = [0u8; 16];
+        t9[0] = 9;
+        t9[1] = 16;
+        t9[4..8].copy_from_slice(&0x0000_0102u32.to_le_bytes());
+        t9[8..12].copy_from_slice(&1u32.to_le_bytes());
+        t9[12..16].copy_from_slice(&1u32.to_le_bytes());
+        madt.extend_from_slice(&t9);
+        // Type 1: I/O APIC @ 0xFEC0_0000, GSI 0
+        let mut io = [0u8; 12];
+        io[0] = 1;
+        io[1] = 12;
+        io[4..8].copy_from_slice(&0xFEC0_0000u32.to_le_bytes());
+        madt.extend_from_slice(&io);
+        // Type 2: ISA IRQ0 -> GSI 2 (BusDefault = 0x0000)
+        madt.extend_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
+        // Type 2: ISA IRQ9 -> GSI 9 (ActiveHigh + Level = 0x000D)
+        madt.extend_from_slice(&[2, 10, 0, 9, 9, 0, 0, 0, 0x0D, 0]);
+        let len = madt.len() as u32;
+        madt[4..8].copy_from_slice(&len.to_le_bytes());
+        let sum: u8 = madt.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        madt[9] = 0u8.wrapping_sub(sum);
+
+        let topo = parse_madt_bytes(&madt, 40).unwrap();
+        let ranges = [GsiRange { start: 0, end: 23 }];
+
+        assert_eq!(validate_ioapic_destination(&topo, 0), Ok(0));
+        // Unlisted APIC ID 7 must be rejected.
+        assert_eq!(
+            validate_ioapic_destination(&topo, 7),
+            Err(IoApicValidationError::DestinationNotInMadt)
+        );
+        // 32-bit x2APIC ID 0x102 must NOT silently truncate to 0x02!
+        assert_eq!(
+            validate_ioapic_destination(&topo, 0x102),
+            Err(IoApicValidationError::DestinationOutOfPhysicalRange)
+        );
+
+        // IRQ0 BusDefault resolves to GSI 2, ActiveHigh, Edge; unrelated IRQ9 Level is allowed.
+        assert_eq!(
+            resolve_isa_irq_route(&topo, &ranges, 0, true),
+            Ok((0, 2, Polarity::ActiveHigh, TriggerMode::Edge))
+        );
+        // Requesting edge-only timer routing on Level-triggered IRQ9 is rejected!
+        assert_eq!(
+            resolve_isa_irq_route(&topo, &ranges, 9, true),
+            Err(IoApicValidationError::UnsupportedLevelTriggeredTimerOverride)
+        );
+        // Out-of-range override (if ranges only cover 0..7, IRQ9 -> GSI 9 fails even when routing IRQ0!).
+        assert_eq!(
+            resolve_isa_irq_route(&topo, &[GsiRange { start: 0, end: 7 }], 0, true),
+            Err(IoApicValidationError::OverrideOutsideGsiRanges)
+        );
+
+        // Unused masked entry uses vector 0xFF rather than illegal vector 0x00.
+        let (masked_lo, masked_hi) = encode_ioapic_masked_unused();
+        assert_eq!(masked_lo & 0xFF, LAPIC_SPURIOUS_VECTOR as u32);
+        assert_ne!(masked_lo & IOAPIC_REDIR_MASK, 0);
+        assert_eq!(masked_hi, 0);
     }
 }

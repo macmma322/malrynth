@@ -24,8 +24,19 @@ check grep -q 'Independent security and architecture reviewer' "$ROOT/docs/opera
 check grep -q 'guidance-only' "$ROOT/manifests/capabilities.toml"
 check grep -q 'engineering-environment@80af571bc7caab778d4491077c90e78c84faf3b1' "$ROOT/docs/operations/ENGINEERING-ADOPTION.md"
 check grep -q 'engineering-blueprint@f78799f38fd8ffcaa68e0e3f88e7227571141d54' "$ROOT/docs/operations/ENGINEERING-ADOPTION.md"
-if command -v python3 >/dev/null 2>&1; then
-    check python3 - "$ROOT/manifests/capabilities.toml" <<'PY'
+PY_BIN=""
+for _py_cand in python3 python; do
+    if command -v "${_py_cand}" >/dev/null 2>&1 && "${_py_cand}" -c 'import sys, tomllib' >/dev/null 2>&1; then
+        PY_BIN="${_py_cand}"
+        break
+    fi
+done
+CAP_PATH="$ROOT/manifests/capabilities.toml"
+if command -v cygpath >/dev/null 2>&1; then
+    CAP_PATH="$(cygpath -m "$CAP_PATH")"
+fi
+if [[ -n "${PY_BIN}" ]]; then
+    check "${PY_BIN}" - "$CAP_PATH" <<'PY'
 import sys
 import tomllib
 import re

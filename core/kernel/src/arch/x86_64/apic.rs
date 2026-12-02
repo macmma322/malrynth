@@ -171,6 +171,9 @@ pub enum ApicInitError {
     MissingXApicMmioMapping,
     /// `SVR` software-enable bit failed hardware readback after initialization.
     SvrReadbackFailed,
+    /// Neither CPUID (`0x15` / `0x40000010`) nor 8254 PIT Channel 2 yielded a bounded Local APIC
+    /// timer rate, so M1D refuses to claim timer/GPR qualification without live IRQs.
+    UncalibratedLocalApicTimer,
     /// Live periodic timer interrupt failed to fire, clobbered a GPR/`RSP`, left `ISR` set after
     /// `EOI`, triggered an APIC error, or failed monotonic clock progression.
     LiveTimerValidationFailed,
@@ -212,6 +215,11 @@ pub struct InitializedLocalApicTime {
 /// Probes `IA32_APIC_BASE` safely before `CR3` switches so `memory_boot` knows which 4 KiB
 /// physical page (if any) to map as `MmioUncached` in the Explicit MMIO Window.
 pub(crate) fn probe_xapic_mmio_phys(max_phys_bits: u8) -> Option<u64> {
+    #[cfg(feature = "fault-test")]
+    if option_env!("MALRYNTH_FAULT_CASE") == Some("synthetic-no-apic") {
+        return None;
+    }
+
     let cpu = crate::arch::x86_64::query_cpu_interrupt_time_info();
     if !cpu.apic_supported {
         return None;
@@ -421,6 +429,11 @@ pub(crate) fn reset_ioapic_irq_count() {
     IOAPIC_IRQ_TICKS.store(0, Ordering::Release);
 }
 
+/// Returns the number of Local APIC error interrupts (`LVT_ERROR`) observed since reset/arm.
+pub(crate) fn error_irq_count() -> u64 {
+    ERROR_IRQ_COUNT.load(Ordering::Acquire)
+}
+
 /// Checks whether a Local APIC ISR bit remains set for a vector.
 pub(crate) unsafe fn vector_in_service(vector: u8) -> bool {
     // SAFETY: caller runs with the Local APIC initialized and interrupts masked.
@@ -487,7 +500,7 @@ unsafe fn measure_one_pit_window() -> Option<(u64, u64)> {
 }
 
 unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
-    let mut arch_tsc: Option<(CalibrationSource, u64)> = None;
+    let mut arch_tsc: Option<(CalibrationSource, u64, Option<u64>)> = None;
 
     if cpu.max_basic_leaf >= 0x15 {
         let (denom, numer, crystal_hz, _) = cpuid(0x15, 0);
@@ -496,8 +509,10 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
         } else {
             None
         };
-        if let Some((src, hz, _)) = decode_cpuid_15h_16h(denom, numer, crystal_hz, mhz_16h) {
-            arch_tsc = Some((src, hz));
+        if let Some((src, hz, crystal_lapic)) =
+            decode_cpuid_15h_16h(denom, numer, crystal_hz, mhz_16h)
+        {
+            arch_tsc = Some((src, hz, crystal_lapic));
         }
     }
 
@@ -512,7 +527,7 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
             } else if let Some(cal) = decode_hypervisor_freq_leaf(tsc_khz, 0, 16)
                 && let Some(hz) = cal.tsc_hz
             {
-                arch_tsc = Some((CalibrationSource::Hypervisor40000010h, hz));
+                arch_tsc = Some((CalibrationSource::Hypervisor40000010h, hz, None));
             }
         }
     }
@@ -540,11 +555,11 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
             (MIN_PLAUSIBLE_LAPIC_TIMER_HZ..=MAX_PLAUSIBLE_LAPIC_TIMER_HZ).contains(&hz)
         });
 
-        if let Some((src, hz)) = arch_tsc {
+        if let Some((src, hz, crystal_lapic)) = arch_tsc {
             return TimeCalibration {
                 source: src,
                 tsc_hz: Some(hz),
-                lapic_timer_hz: pit_apic_hz,
+                lapic_timer_hz: pit_apic_hz.or(crystal_lapic),
                 spread_ppm: apic_ppm,
             };
         }
@@ -558,16 +573,29 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
         }
     }
 
-    if let Some((src, hz)) = arch_tsc {
+    if let Some((src, hz, crystal_lapic)) = arch_tsc {
         return TimeCalibration {
             source: src,
             tsc_hz: Some(hz),
-            lapic_timer_hz: None,
+            lapic_timer_hz: crystal_lapic,
             spread_ppm: 0,
         };
     }
 
     TimeCalibration::UNCALIBRATED
+}
+
+#[inline]
+unsafe fn mask_periodic_timer() {
+    // SAFETY: caller holds single-core Local APIC ownership during M1D validation.
+    unsafe {
+        disable_interrupts();
+        lapic_write(
+            LAPIC_REG_LVT_TIMER,
+            encode_lvt_timer(LAPIC_TIMER_VECTOR, false, true).unwrap(),
+        );
+        lapic_write(LAPIC_REG_TIMER_INIT_COUNT, 0);
+    }
 }
 
 fn verify_gpr_snapshot(snap: &IrqGprSnapshot) -> bool {
@@ -595,7 +623,16 @@ pub unsafe fn initialize_and_verify(
     max_phys_bits: u8,
     xapic_mmio_virt: Option<u64>,
 ) -> Result<InitializedLocalApicTime, ApicInitError> {
-    let cpu = crate::arch::x86_64::query_cpu_interrupt_time_info();
+    #[allow(unused_mut)]
+    let mut cpu = crate::arch::x86_64::query_cpu_interrupt_time_info();
+    #[cfg(feature = "fault-test")]
+    if option_env!("MALRYNTH_FAULT_CASE") == Some("synthetic-no-apic") {
+        println!(
+            "SYNTHETIC QUALIFICATION INJECTION: forcing CpuInterruptTimeInfo.apic_supported=false (not real APIC-disabled hardware)"
+        );
+        cpu.apic_supported = false;
+    }
+
     if !cpu.tsc_supported {
         return Err(ApicInitError::CpuLacksTsc);
     }
@@ -640,7 +677,9 @@ pub unsafe fn initialize_and_verify(
     // SAFETY: single-core boot with `IF == 0`.
     unsafe { quarantine_legacy_8259_pic() };
 
-    // 2. Read version/ID, mask all LVT entries, clear TPR & ESR, and software-enable `SVR`.
+    // 2. Read version/ID, mask all LVT entries with valid >= 32 vectors (never illegal vector 0x00
+    //    per Intel SDM Vol. 3A §10.5.2), clear TPR & ESR, and software-enable `SVR`.
+    let unused_masked_lvt = LVT_MASKED | u32::from(LAPIC_SPURIOUS_VECTOR);
     let (apic_id, apic_version, max_lvt_entry) = unsafe {
         let raw_id = lapic_read(LAPIC_REG_ID);
         let id = match validated.mode {
@@ -653,20 +692,20 @@ pub unsafe fn initialize_and_verify(
             LAPIC_REG_LVT_TIMER,
             LVT_MASKED | u32::from(LAPIC_TIMER_VECTOR),
         );
-        lapic_write(LAPIC_REG_LVT_LINT0, LVT_MASKED);
-        lapic_write(LAPIC_REG_LVT_LINT1, LVT_MASKED);
+        lapic_write(LAPIC_REG_LVT_LINT0, unused_masked_lvt);
+        lapic_write(LAPIC_REG_LVT_LINT1, unused_masked_lvt);
         lapic_write(
             LAPIC_REG_LVT_ERROR,
             LVT_MASKED | u32::from(LAPIC_ERROR_VECTOR),
         );
         if max_lvt >= 4 {
-            lapic_write(LAPIC_REG_LVT_PMC, LVT_MASKED);
+            lapic_write(LAPIC_REG_LVT_PMC, unused_masked_lvt);
         }
         if max_lvt >= 5 {
-            lapic_write(LAPIC_REG_LVT_THERMAL, LVT_MASKED);
+            lapic_write(LAPIC_REG_LVT_THERMAL, unused_masked_lvt);
         }
         if max_lvt >= 6 {
-            lapic_write(LAPIC_REG_LVT_CMCI, LVT_MASKED);
+            lapic_write(LAPIC_REG_LVT_CMCI, unused_masked_lvt);
         }
 
         lapic_write(LAPIC_REG_TPR, 0);
@@ -700,95 +739,90 @@ pub unsafe fn initialize_and_verify(
     CLOCK_READY.store(true, Ordering::Release);
 
     // 5. Live periodic Local APIC timer delivery, EOI acknowledgement, 15-GPR preservation, and
-    //    monotonicity validation.
-    let mut delivered_timer_irqs = 0u64;
-    let mut measured_window_nanos = None;
+    //    monotonicity validation. M1D refuses to report timer qualification without a calibrated
+    //    Local APIC timer rate and real delivered interrupts.
+    let lapic_hz = calibration
+        .lapic_timer_hz
+        .ok_or(ApicInitError::UncalibratedLocalApicTimer)?;
     let expected_window_nanos =
         (REQUIRED_VALIDATION_TICKS * 1_000_000_000) / u64::from(VALIDATION_TIMER_HZ);
+    let init_count = compute_periodic_initial_count(lapic_hz, VALIDATION_TIMER_HZ)
+        .ok_or(ApicInitError::LiveTimerValidationFailed)?;
 
-    if let Some(lapic_hz) = calibration.lapic_timer_hz {
-        let init_count = compute_periodic_initial_count(lapic_hz, VALIDATION_TIMER_HZ)
-            .ok_or(ApicInitError::LiveTimerValidationFailed)?;
+    TIMER_IRQ_TICKS.store(0, Ordering::Release);
+    ERROR_IRQ_COUNT.store(0, Ordering::Release);
 
-        TIMER_IRQ_TICKS.store(0, Ordering::Release);
-        ERROR_IRQ_COUNT.store(0, Ordering::Release);
+    let obs_before = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
+    let mut prev_obs = obs_before;
 
-        let obs_before = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
-        let mut prev_obs = obs_before;
+    // Arm periodic timer on `LAPIC_TIMER_VECTOR` (`0x30`) while `IF == 0`.
+    // SAFETY: IDT vector `0x30` is installed and `init_count > 0`.
+    unsafe {
+        lapic_write(LAPIC_REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
+        lapic_write(
+            LAPIC_REG_LVT_TIMER,
+            encode_lvt_timer(LAPIC_TIMER_VECTOR, true, false).unwrap(),
+        );
+        lapic_write(LAPIC_REG_TIMER_INIT_COUNT, init_count);
+    }
 
-        // Arm periodic timer on `LAPIC_TIMER_VECTOR` (`0x30`) while `IF == 0`.
-        // SAFETY: IDT vector `0x30` is installed and `init_count > 0`.
+    let mut wakeups = 0u32;
+    while TIMER_IRQ_TICKS.load(Ordering::Acquire) < REQUIRED_VALIDATION_TICKS && wakeups < 32 {
+        let mut snap = IrqGprSnapshot::default();
+        // SAFETY: `IDT` and guarded stacks are active; `malrynth_halt_for_irq_preserving_gprs`
+        // executes `sti; hlt; cli` and saves all 15 GPRs + `RSP`.
         unsafe {
-            lapic_write(LAPIC_REG_TIMER_DIVIDE, TIMER_DIVIDE_BY_16);
-            lapic_write(
-                LAPIC_REG_LVT_TIMER,
-                encode_lvt_timer(LAPIC_TIMER_VECTOR, true, false).unwrap(),
-            );
-            lapic_write(LAPIC_REG_TIMER_INIT_COUNT, init_count);
+            malrynth_halt_for_irq_preserving_gprs(&raw mut snap);
         }
-
-        let mut wakeups = 0u32;
-        while TIMER_IRQ_TICKS.load(Ordering::Acquire) < REQUIRED_VALIDATION_TICKS && wakeups < 32 {
-            let mut snap = IrqGprSnapshot::default();
-            // SAFETY: `IDT` and guarded stacks are active; `malrynth_halt_for_irq_preserving_gprs`
-            // executes `sti; hlt; cli` and saves all 15 GPRs + `RSP`.
-            unsafe {
-                malrynth_halt_for_irq_preserving_gprs(&raw mut snap);
-            }
-            if !verify_gpr_snapshot(&snap) {
-                // Mask timer before returning error.
-                unsafe {
-                    disable_interrupts();
-                    lapic_write(
-                        LAPIC_REG_LVT_TIMER,
-                        encode_lvt_timer(LAPIC_TIMER_VECTOR, false, true).unwrap(),
-                    );
-                    lapic_write(LAPIC_REG_TIMER_INIT_COUNT, 0);
-                }
-                return Err(ApicInitError::LiveTimerValidationFailed);
-            }
-            let cur_obs = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
-            if cur_obs.delta_ticks < prev_obs.delta_ticks {
-                return Err(ApicInitError::LiveTimerValidationFailed);
-            }
-            if let (Some(prev_ns), Some(cur_ns)) = (prev_obs.elapsed_nanos, cur_obs.elapsed_nanos)
-                && cur_ns < prev_ns
-            {
-                return Err(ApicInitError::LiveTimerValidationFailed);
-            }
-            prev_obs = cur_obs;
-            wakeups += 1;
-        }
-
-        // Mask periodic LVT Timer cleanly now that `IF == 0` and verify `ISR[0x30] == 0`.
-        let isr_stuck = unsafe {
-            disable_interrupts();
-            lapic_write(
-                LAPIC_REG_LVT_TIMER,
-                encode_lvt_timer(LAPIC_TIMER_VECTOR, false, true).unwrap(),
-            );
-            lapic_write(LAPIC_REG_TIMER_INIT_COUNT, 0);
-            lapic_is_in_service(LAPIC_TIMER_VECTOR)
-        };
-
-        delivered_timer_irqs = TIMER_IRQ_TICKS.load(Ordering::Acquire);
-        let obs_after = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
-
-        if isr_stuck
-            || delivered_timer_irqs < REQUIRED_VALIDATION_TICKS
-            || ERROR_IRQ_COUNT.load(Ordering::Acquire) != 0
-            || obs_after.delta_ticks <= obs_before.delta_ticks
-        {
+        if !verify_gpr_snapshot(&snap) {
+            // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
+            unsafe { mask_periodic_timer() };
             return Err(ApicInitError::LiveTimerValidationFailed);
         }
-
-        if let (Some(ns_start), Some(ns_end)) = (obs_before.elapsed_nanos, obs_after.elapsed_nanos)
-        {
-            if ns_end <= ns_start {
-                return Err(ApicInitError::LiveTimerValidationFailed);
-            }
-            measured_window_nanos = Some(ns_end - ns_start);
+        let Some(cur_obs) = monotonic_now() else {
+            // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
+            unsafe { mask_periodic_timer() };
+            return Err(ApicInitError::LiveTimerValidationFailed);
+        };
+        if cur_obs.delta_ticks < prev_obs.delta_ticks {
+            // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
+            unsafe { mask_periodic_timer() };
+            return Err(ApicInitError::LiveTimerValidationFailed);
         }
+        if let (Some(prev_ns), Some(cur_ns)) = (prev_obs.elapsed_nanos, cur_obs.elapsed_nanos)
+            && cur_ns < prev_ns
+        {
+            // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
+            unsafe { mask_periodic_timer() };
+            return Err(ApicInitError::LiveTimerValidationFailed);
+        }
+        prev_obs = cur_obs;
+        wakeups += 1;
+    }
+
+    // Mask periodic LVT Timer cleanly now that `IF == 0` and verify `ISR[0x30] == 0`.
+    let isr_stuck = unsafe {
+        mask_periodic_timer();
+        lapic_is_in_service(LAPIC_TIMER_VECTOR)
+    };
+
+    let delivered_timer_irqs = TIMER_IRQ_TICKS.load(Ordering::Acquire);
+    let obs_after = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
+
+    if isr_stuck
+        || delivered_timer_irqs < REQUIRED_VALIDATION_TICKS
+        || ERROR_IRQ_COUNT.load(Ordering::Acquire) != 0
+        || obs_after.delta_ticks <= obs_before.delta_ticks
+    {
+        return Err(ApicInitError::LiveTimerValidationFailed);
+    }
+
+    let mut measured_window_nanos = None;
+    if let (Some(ns_start), Some(ns_end)) = (obs_before.elapsed_nanos, obs_after.elapsed_nanos) {
+        if ns_end <= ns_start {
+            return Err(ApicInitError::LiveTimerValidationFailed);
+        }
+        measured_window_nanos = Some(ns_end - ns_start);
     }
 
     Ok(InitializedLocalApicTime {

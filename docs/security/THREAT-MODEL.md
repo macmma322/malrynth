@@ -2,11 +2,13 @@
 
 **Status:** DRAFT. Revised every milestone.
 **Scope of *current* validity:** M0 boot and M1A physical-memory ownership on `main`; M1B
-virtual-memory protections and M1C exception/fault containment (`GDT`/`TSS`/`IST1`/`IDT`) on the
-QEMU-verified `feature/m1c-hardware-readiness` candidate branch (ADR-0007 `PROPOSED` and
-`docs/architecture/MEMORY-MODEL.md`). Most mitigations below remain PLANNED and explicitly labelled
-as such. **Malrynth currently mitigates only boot handoff validation, physical ownership
-reservation, kernel memory-layout invariants, and ring-0 CPU exception containment under M1.**
+virtual-memory protections, M1C exception/fault containment (`GDT`/`TSS`/`IST1`/`IDT`), M1D
+Local APIC / monotonic time / bounded MADT I/O APIC routing, and M1E validated ACPI RSDP/RSDT/XSDT/MADT
+discovery on continuation branches (ADR-0007 `PROPOSED` and `docs/architecture/MEMORY-MODEL.md`).
+Most mitigations below remain PLANNED and explicitly labelled as such. **Malrynth currently
+mitigates only boot handoff validation, physical ownership reservation, kernel memory-layout
+invariants, non-RAM MMIO aperture enforcement, and ring-0 CPU exception/interrupt containment
+under M1.**
 
 ## Assets
 
