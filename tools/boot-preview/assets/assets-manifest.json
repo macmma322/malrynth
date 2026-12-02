@@ -1,0 +1,62 @@
+{
+  "manifestVersion": 1,
+  "brandAuthority": "Neon (visual identity owner — approved master assets pending)",
+  "provisionalAuthor": "Argon (boot experience R0)",
+  "swapInContract": {
+    "viewBox": "0 0 128 128",
+    "requiredPartsForPrecisionAssembly": [
+      "bezel",
+      "left-pillar",
+      "left-diag",
+      "right-diag",
+      "right-pillar",
+      "apex"
+    ],
+    "notes": "Replacing these SVG files with Neon-approved masters requires zero renderer code edits provided viewBox and semantic part attributes are preserved (or Direction B/C static silhouette rendering is used)."
+  },
+  "assets": [
+    {
+      "id": "emblem-primary",
+      "path": "assets/malrynth-emblem-provisional.svg",
+      "status": "provisional-argon-r0",
+      "format": "image/svg+xml",
+      "viewBox": "0 0 128 128",
+      "origin": "First-party clean-room geometric vector authored by Argon for R0 preview.",
+      "thirdPartyDependencies": [],
+      "license": "First-party Malrynth workspace asset (provisional)",
+      "earlyBootRasterEstimateBytes": {
+        "96x96_indexed_8bit": 9216,
+        "96x96_bgrx32": 36864,
+        "128x128_bgrx32": 65536
+      }
+    },
+    {
+      "id": "emblem-mono",
+      "path": "assets/malrynth-emblem-mono.svg",
+      "status": "provisional-argon-r0",
+      "format": "image/svg+xml",
+      "viewBox": "0 0 128 128",
+      "origin": "First-party clean-room monochrome silhouette for Accessible High-Contrast and Panic views.",
+      "thirdPartyDependencies": [],
+      "license": "First-party Malrynth workspace asset (provisional)",
+      "earlyBootRasterEstimateBytes": {
+        "64x64_1bit_mask": 512,
+        "96x96_1bit_mask": 1152
+      }
+    },
+    {
+      "id": "emblem-small",
+      "path": "assets/malrynth-emblem-small.svg",
+      "status": "provisional-argon-r0",
+      "format": "image/svg+xml",
+      "viewBox": "0 0 32 32",
+      "origin": "First-party optical small-size emblem for diagnostic headers and compact bars.",
+      "thirdPartyDependencies": [],
+      "license": "First-party Malrynth workspace asset (provisional)",
+      "earlyBootRasterEstimateBytes": {
+        "32x32_1bit_mask": 128,
+        "32x32_bgrx32": 4096
+      }
+    }
+  ]
+}

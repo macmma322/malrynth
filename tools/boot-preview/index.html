@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Malrynth Boot &amp; Recovery Preview Studio (R0)</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#display-stage" id="skip-link">Skip to simulated display</a>
+
+  <div class="studio-shell" id="studio-shell">
+    <aside class="studio-sidebar" id="studio-sidebar" aria-label="Preview Controls">
+      <header class="studio-header">
+        <div class="studio-title-row">
+          <img src="./assets/malrynth-emblem-small.svg" width="24" height="24" alt="" aria-hidden="true" />
+          <h1 id="studio-title">Malrynth Boot &amp; Recovery Preview Studio</h1>
+        </div>
+        <p class="studio-subtitle" id="studio-subtitle"></p>
+        <p class="studio-notice" id="studio-notice"></p>
+      </header>
+
+      <div class="studio-controls">
+        <fieldset class="control-group">
+          <legend id="legend-scenario"></legend>
+          <label class="field">
+            <span id="label-scenario"></span>
+            <select id="ctrl-scenario"></select>
+          </label>
+          <label class="field">
+            <span id="label-speed"></span>
+            <select id="ctrl-speed"></select>
+          </label>
+          <div class="btn-row">
+            <button type="button" class="studio-btn studio-btn-primary" id="btn-replay"></button>
+            <button type="button" class="studio-btn" id="btn-pause"></button>
+          </div>
+        </fieldset>
+
+        <fieldset class="control-group">
+          <legend id="legend-visual"></legend>
+          <label class="field">
+            <span id="label-direction"></span>
+            <select id="ctrl-direction"></select>
+          </label>
+          <label class="field">
+            <span id="label-mode"></span>
+            <select id="ctrl-mode"></select>
+          </label>
+          <label class="field">
+            <span id="label-theme"></span>
+            <select id="ctrl-theme"></select>
+          </label>
+          <label class="field">
+            <span id="label-motion"></span>
+            <select id="ctrl-motion"></select>
+          </label>
+        </fieldset>
+
+        <fieldset class="control-group">
+          <legend id="legend-display"></legend>
+          <label class="field">
+            <span id="label-resolution"></span>
+            <select id="ctrl-resolution"></select>
+          </label>
+          <label class="field">
+            <span id="label-text-scale"></span>
+            <select id="ctrl-text-scale"></select>
+          </label>
+          <label class="field">
+            <span id="label-language"></span>
+            <select id="ctrl-language"></select>
+          </label>
+        </fieldset>
+
+        <fieldset class="control-group">
+          <legend id="legend-inject"></legend>
+          <div class="btn-grid">
+            <button type="button" class="studio-btn" id="btn-inject-warning"></button>
+            <button type="button" class="studio-btn" id="btn-inject-fatal"></button>
+            <button type="button" class="studio-btn" id="btn-inject-unsupported"></button>
+            <button type="button" class="studio-btn studio-btn-danger" id="btn-inject-panic"></button>
+            <button type="button" class="studio-btn" id="btn-open-recovery"></button>
+            <button type="button" class="studio-btn" id="btn-toggle-diag"></button>
+          </div>
+          <button type="button" class="studio-btn studio-btn-ghost" id="btn-clean-view"></button>
+        </fieldset>
+
+        <section class="telemetry-card" aria-label="Live State Telemetry">
+          <h2 id="telemetry-heading"></h2>
+          <dl class="telemetry-dl" id="telemetry-dl"></dl>
+        </section>
+      </div>
+    </aside>
+
+    <main class="studio-main" id="display-stage" tabindex="-1">
+      <button type="button" class="studio-btn floating-show-btn" id="btn-show-chrome" hidden></button>
+      <div class="stage-frame" id="stage-frame">
+        <div class="display-viewport" id="display-viewport" aria-label="Simulated Malrynth Display"></div>
+      </div>
+    </main>
+  </div>
+
+  <script type="module" src="./src/studio.mjs"></script>
+</body>
+</html>

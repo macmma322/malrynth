@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Malrynth provisional emblem">
+  <!-- PROVISIONAL ASSET (provisional-argon-r0): Replace with Neon-approved master SVG -->
+  <defs>
+    <linearGradient id="ml-chassis-fill" x1="16%" y1="10%" x2="86%" y2="92%">
+      <stop offset="0%" stop-color="#272C34"/>
+      <stop offset="52%" stop-color="#191D23"/>
+      <stop offset="100%" stop-color="#12151A"/>
+    </linearGradient>
+    <linearGradient id="ml-bezel-stroke" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="#9AA5B4"/>
+      <stop offset="45%" stop-color="#4B5360"/>
+      <stop offset="100%" stop-color="#6F7A88"/>
+    </linearGradient>
+    <linearGradient id="ml-titanium-light" x1="15%" y1="0%" x2="85%" y2="100%">
+      <stop offset="0%" stop-color="#E5E9EE"/>
+      <stop offset="48%" stop-color="#B4BDC8"/>
+      <stop offset="100%" stop-color="#76808E"/>
+    </linearGradient>
+    <linearGradient id="ml-titanium-mid" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#C8D0DA"/>
+      <stop offset="55%" stop-color="#909AA8"/>
+      <stop offset="100%" stop-color="#606976"/>
+    </linearGradient>
+    <linearGradient id="ml-keystone-warm" x1="20%" y1="0%" x2="80%" y2="100%">
+      <stop offset="0%" stop-color="#DFC89F"/>
+      <stop offset="55%" stop-color="#BFA377"/>
+      <stop offset="100%" stop-color="#8B7552"/>
+    </linearGradient>
+  </defs>
+  <g data-part="bezel">
+    <path d="M 32 8 L 96 8 L 120 32 L 120 96 L 96 120 L 32 120 L 8 96 L 8 32 Z"
+          fill="url(#ml-chassis-fill)" stroke="url(#ml-bezel-stroke)" stroke-width="1.5"/>
+    <path d="M 37 16 L 91 16 L 112 37 L 112 91 L 91 112 L 37 112 L 16 91 L 16 37 Z"
+          fill="#0F1216" stroke="#2B313B" stroke-width="1"/>
+    <line x1="20" y1="64" x2="25" y2="64" stroke="#3F4754" stroke-width="1.25" stroke-linecap="square"/>
+    <line x1="103" y1="64" x2="108" y2="64" stroke="#3F4754" stroke-width="1.25" stroke-linecap="square"/>
+  </g>
+  <polygon data-part="left-pillar" points="32,34 45,34 45,94 32,94" fill="url(#ml-titanium-light)"/>
+  <polygon data-part="left-diag" points="45,34 64,59 64,74 45,50" fill="url(#ml-titanium-mid)"/>
+  <polygon data-part="right-diag" points="83,34 83,50 64,74 64,59" fill="url(#ml-titanium-light)"/>
+  <polygon data-part="right-pillar" points="83,34 96,34 96,94 83,94" fill="url(#ml-titanium-mid)"/>
+  <polygon data-part="apex" points="64,53 71,62 64,74 57,62" fill="url(#ml-keystone-warm)"/>
+</svg>
