@@ -7,24 +7,27 @@ use crate::arch::x86_64::{
     CpuInterruptTimeInfo, cpuid, disable_interrupts, inb, outb, rdmsr, rdtsc_serialized, wrmsr,
 };
 use crate::println;
-use core::arch::global_asm;
+use core::arch::{asm, global_asm};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use malrynth_kernel::acpi::MadtTopology;
 use malrynth_kernel::exceptions::ExceptionFrame;
 use malrynth_kernel::interrupts::{
     APIC_BASE_GLOBAL_ENABLE, ApicOperatingMode, ApicValidationError, IA32_APIC_BASE_MSR,
     InterruptDisposition, LAPIC_ERROR_VECTOR, LAPIC_REG_EOI, LAPIC_REG_ESR, LAPIC_REG_ID,
-    LAPIC_REG_LVT_CMCI, LAPIC_REG_LVT_ERROR, LAPIC_REG_LVT_LINT0, LAPIC_REG_LVT_LINT1,
-    LAPIC_REG_LVT_PMC, LAPIC_REG_LVT_THERMAL, LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR,
+    LAPIC_REG_IRR_BASE, LAPIC_REG_ISR_BASE, LAPIC_REG_LVT_CMCI, LAPIC_REG_LVT_ERROR,
+    LAPIC_REG_LVT_LINT0, LAPIC_REG_LVT_LINT1, LAPIC_REG_LVT_PMC, LAPIC_REG_LVT_THERMAL,
+    LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR,
     LAPIC_REG_TIMER_CURRENT_COUNT, LAPIC_REG_TIMER_DIVIDE, LAPIC_REG_TIMER_INIT_COUNT,
     LAPIC_REG_TPR, LAPIC_REG_VERSION, LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR,
     LEGACY_PIC_VECTOR_BASE, LVT_MASKED, TIMER_DIVIDE_BY_16, decode_lapic_version, encode_lvt_timer,
-    encode_svr, lapic_isr_offset_and_mask, validate_apic_base_msr, xapic_offset_to_x2apic_msr,
+    encode_svr, lapic_isr_offset_and_mask, validate_apic_base_msr, validate_bsp_identity,
+    xapic_offset_to_x2apic_msr,
 };
 use malrynth_kernel::time::{
-    CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
+    BootIrqPollBudget, CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
     MIN_PLAUSIBLE_LAPIC_TIMER_HZ, MIN_PLAUSIBLE_TSC_HZ, MonotonicObservation, TimeCalibration,
-    compute_periodic_initial_count, decode_cpuid_15h_16h, decode_hypervisor_freq_leaf,
+    compute_periodic_initial_count, decode_cpuid_15h,
     median_and_spread_ppm, pit_window_ticks_to_hz, ticks_to_nanos_saturating,
 };
 
@@ -86,15 +89,15 @@ const _: () = {
     assert!(size_of::<IrqGprSnapshot>() == 0x88);
 };
 
-// Loads 15 distinct sentinel values into `rax..r15`, executes `sti; hlt; cli` (where Intel's
-// architectural one-instruction `STI` shadow ensures any pending/arriving Local APIC timer IRQ
-// preempts `hlt` with all 15 sentinel GPRs live!), and records post-`iretq` GPRs + `RSP`.
+// Loads 15 sentinel GPRs and opens a finite IRQ window. NOP consumes the one-instruction STI
+// shadow; pending IRQs can be serviced with all sentinels live before CLI. This returns even
+// without an IRQ so the caller can enforce a deadline, then records the GPRs and RSP.
 global_asm!(
     r#"
     .section .text, "ax", @progbits
-    .global malrynth_halt_for_irq_preserving_gprs
+    .global malrynth_poll_irq_preserving_gprs
     .balign 16
-malrynth_halt_for_irq_preserving_gprs:
+malrynth_poll_irq_preserving_gprs:
     push rbp
     push rbx
     push r12
@@ -122,7 +125,10 @@ malrynth_halt_for_irq_preserving_gprs:
     movabs r15, 0xB17E00000000000F
 
     sti
-    hlt
+    nop
+    .rept 8
+    pause
+    .endr
     cli
 
     push rdi
@@ -157,7 +163,7 @@ malrynth_halt_for_irq_preserving_gprs:
 );
 
 unsafe extern "C" {
-    fn malrynth_halt_for_irq_preserving_gprs(out: *mut IrqGprSnapshot);
+    fn malrynth_poll_irq_preserving_gprs(out: *mut IrqGprSnapshot);
 }
 
 /// Errors encountered during M1D Local APIC and monotonic-timer bring-up.
@@ -434,10 +440,37 @@ pub(crate) fn error_irq_count() -> u64 {
     ERROR_IRQ_COUNT.load(Ordering::Acquire)
 }
 
-/// Checks whether a Local APIC ISR bit remains set for a vector.
-pub(crate) unsafe fn vector_in_service(vector: u8) -> bool {
-    // SAFETY: caller runs with the Local APIC initialized and interrupts masked.
-    unsafe { lapic_is_in_service(vector) }
+/// Whether the Local APIC has accepted this vector but not completed it (IRR or ISR).
+pub(crate) unsafe fn vector_outstanding(vector: u8) -> bool {
+    let (isr_off, mask) = lapic_isr_offset_and_mask(vector);
+    // SAFETY: the corresponding IRR offset is a valid register in the initialized LAPIC.
+    unsafe {
+        (lapic_read(isr_off + LAPIC_REG_IRR_BASE - LAPIC_REG_ISR_BASE) & mask) != 0
+            || lapic_is_in_service(vector)
+    }
+}
+
+/// Opens a finite IRQ window when the IDT and guarded stack are active and IF is clear.
+pub(crate) unsafe fn poll_boot_irqs() {
+    // SAFETY: caller ensures interrupt dispatch is initialized; CLI restores IF == 0.
+    unsafe { asm!("sti", "nop", ".rept 8", "pause", ".endr", "cli") };
+}
+
+/// Drains the masked boot source via normal dispatch without sending a blind EOI.
+pub(crate) unsafe fn drain_boot_vector(vector: u8, mut sending: impl FnMut() -> bool) -> bool {
+    let Some(start) = monotonic_now() else {
+        return false;
+    };
+    let mut budget = BootIrqPollBudget::new(start);
+    // SAFETY: callers own the disabled boot source and the guarded IDT is ready.
+    while sending() || unsafe { vector_outstanding(vector) } {
+        if monotonic_now().is_none_or(|now| budget.expired(now)) {
+            return false;
+        }
+        // SAFETY: dispatch handles any accepted IRQ normally and IF returns clear.
+        unsafe { poll_boot_irqs() };
+    }
+    true
 }
 
 /// Measures `(tsc_delta, lapic_delta)` over one `PIT_RELOAD_10MS` (`~10 ms`) window using 8254 PIT
@@ -500,37 +533,17 @@ unsafe fn measure_one_pit_window() -> Option<(u64, u64)> {
 }
 
 unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
-    let mut arch_tsc: Option<(CalibrationSource, u64, Option<u64>)> = None;
-
-    if cpu.max_basic_leaf >= 0x15 {
+    // Hypervisor CPUID leaves are not a generic timing ABI. In the current VM profile use
+    // the direct PIT comparison, not a guessed rate from a hypervisor leaf number.
+    let arch_tsc = if !cpu.hypervisor_present
+        && cpu.max_basic_leaf >= 0x15
+        && crate::arch::x86_64::query_cpu_paging_info().vendor_str() == "GenuineIntel"
+    {
         let (denom, numer, crystal_hz, _) = cpuid(0x15, 0);
-        let mhz_16h = if cpu.max_basic_leaf >= 0x16 {
-            Some(cpuid(0x16, 0).0 & 0xFFFF)
-        } else {
-            None
-        };
-        if let Some((src, hz, crystal_lapic)) =
-            decode_cpuid_15h_16h(denom, numer, crystal_hz, mhz_16h)
-        {
-            arch_tsc = Some((src, hz, crystal_lapic));
-        }
-    }
-
-    if arch_tsc.is_none() && cpu.hypervisor_present {
-        let (hv_max, _, _, _) = cpuid(0x4000_0000, 0);
-        if (0x4000_0010..=0x4000_00FF).contains(&hv_max) {
-            let (tsc_khz, apic_khz, _, _) = cpuid(0x4000_0010, 0);
-            if let Some(cal) = decode_hypervisor_freq_leaf(tsc_khz, apic_khz, 16)
-                && cal.lapic_timer_hz.is_some()
-            {
-                return cal;
-            } else if let Some(cal) = decode_hypervisor_freq_leaf(tsc_khz, 0, 16)
-                && let Some(hz) = cal.tsc_hz
-            {
-                arch_tsc = Some((CalibrationSource::Hypervisor40000010h, hz, None));
-            }
-        }
-    }
+        decode_cpuid_15h(denom, numer, crystal_hz)
+    } else {
+        None
+    };
 
     // Run 3 consecutive ~10 ms 8254 PIT Channel 2 hardware reference windows (~30 ms total).
     // SAFETY: `IF == 0`, Local APIC is initialized with LVT Timer masked.
@@ -555,30 +568,56 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
             (MIN_PLAUSIBLE_LAPIC_TIMER_HZ..=MAX_PLAUSIBLE_LAPIC_TIMER_HZ).contains(&hz)
         });
 
-        if let Some((src, hz, crystal_lapic)) = arch_tsc {
+        if let Some((hz, crystal_lapic)) = arch_tsc {
             return TimeCalibration {
-                source: src,
+                source: CalibrationSource::Cpuid15hCrystal,
+                lapic_source: if pit_apic_hz.is_some() {
+                    CalibrationSource::PitChannel2
+                } else if crystal_lapic.is_some() {
+                    CalibrationSource::Cpuid15hCrystal
+                } else {
+                    CalibrationSource::Uncalibrated
+                },
                 tsc_hz: Some(hz),
                 lapic_timer_hz: pit_apic_hz.or(crystal_lapic),
-                spread_ppm: apic_ppm,
+                spread_ppm: tsc_ppm.max(apic_ppm),
+                enumerated_lapic_hz: crystal_lapic,
+                pit_tsc_hz,
+                pit_lapic_hz: pit_apic_hz,
             };
         }
         if pit_tsc_hz.is_some() {
             return TimeCalibration {
                 source: CalibrationSource::PitChannel2,
+                lapic_source: if pit_apic_hz.is_some() {
+                    CalibrationSource::PitChannel2
+                } else {
+                    CalibrationSource::Uncalibrated
+                },
                 tsc_hz: pit_tsc_hz,
                 lapic_timer_hz: pit_apic_hz,
                 spread_ppm: tsc_ppm.max(apic_ppm),
+                enumerated_lapic_hz: None,
+                pit_tsc_hz,
+                pit_lapic_hz: pit_apic_hz,
             };
         }
     }
 
-    if let Some((src, hz, crystal_lapic)) = arch_tsc {
+    if let Some((hz, crystal_lapic)) = arch_tsc {
         return TimeCalibration {
-            source: src,
+            source: CalibrationSource::Cpuid15hCrystal,
+            lapic_source: if crystal_lapic.is_some() {
+                CalibrationSource::Cpuid15hCrystal
+            } else {
+                CalibrationSource::Uncalibrated
+            },
             tsc_hz: Some(hz),
             lapic_timer_hz: crystal_lapic,
             spread_ppm: 0,
+            enumerated_lapic_hz: crystal_lapic,
+            pit_tsc_hz: None,
+            pit_lapic_hz: None,
         };
     }
 
@@ -622,6 +661,7 @@ fn verify_gpr_snapshot(snap: &IrqGprSnapshot) -> bool {
 pub unsafe fn initialize_and_verify(
     max_phys_bits: u8,
     xapic_mmio_virt: Option<u64>,
+    topology: &MadtTopology,
 ) -> Result<InitializedLocalApicTime, ApicInitError> {
     #[allow(unused_mut)]
     let mut cpu = crate::arch::x86_64::query_cpu_interrupt_time_info();
@@ -651,6 +691,22 @@ pub unsafe fn initialize_and_verify(
         max_phys_bits,
     )
     .map_err(ApicInitError::Validation)?;
+
+    if !validated.is_bsp {
+        return Err(ApicInitError::Validation(
+            ApicValidationError::InvalidBootProcessorIdentity,
+        ));
+    }
+    if let ApicOperatingMode::XApicMmio { phys_base } = validated.mode {
+        if topology.local_apic_phys != phys_base {
+            return Err(ApicInitError::Validation(
+                ApicValidationError::MadtLocalApicBaseMismatch,
+            ));
+        }
+        if xapic_mmio_virt.is_none() {
+            return Err(ApicInitError::MissingXApicMmioMapping);
+        }
+    }
 
     if !validated.was_globally_enabled {
         raw_base |= APIC_BASE_GLOBAL_ENABLE;
@@ -686,7 +742,19 @@ pub unsafe fn initialize_and_verify(
             ApicOperatingMode::XApicMmio { .. } => raw_id >> 24,
             ApicOperatingMode::X2ApicMsr => raw_id,
         };
-        let (ver, max_lvt) = decode_lapic_version(lapic_read(LAPIC_REG_VERSION));
+        let (ver, max_lvt) = decode_lapic_version(lapic_read(LAPIC_REG_VERSION))
+            .map_err(ApicInitError::Validation)?;
+        validate_bsp_identity(topology, validated.is_bsp, id).map_err(ApicInitError::Validation)?;
+        // Do not guess which firmware interrupt to acknowledge with an unqualified EOI.
+        for offset in (0..0x80).step_by(0x10) {
+            if lapic_read(LAPIC_REG_ISR_BASE + offset) != 0
+                || lapic_read(LAPIC_REG_IRR_BASE + offset) != 0
+            {
+                return Err(ApicInitError::Validation(
+                    ApicValidationError::OutstandingFirmwareInterrupts,
+                ));
+            }
+        }
 
         lapic_write(
             LAPIC_REG_LVT_TIMER,
@@ -718,9 +786,8 @@ pub unsafe fn initialize_and_verify(
             return Err(ApicInitError::SvrReadbackFailed);
         }
 
-        // Unmask LVT Error (`0xFE`) and clear any stale firmware ISR state.
+        // Unmask LVT Error (`0xFE`); the initial firmware IRR and ISR were empty.
         lapic_write(LAPIC_REG_LVT_ERROR, u32::from(LAPIC_ERROR_VECTOR));
-        lapic_send_eoi();
 
         (id, ver, max_lvt)
     };
@@ -755,6 +822,11 @@ pub unsafe fn initialize_and_verify(
     let obs_before = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
     let mut prev_obs = obs_before;
 
+    // SAFETY: the validation vector belongs to the initialized LAPIC; the source is masked.
+    if unsafe { vector_outstanding(LAPIC_TIMER_VECTOR) } {
+        return Err(ApicInitError::LiveTimerValidationFailed);
+    }
+
     // Arm periodic timer on `LAPIC_TIMER_VECTOR` (`0x30`) while `IF == 0`.
     // SAFETY: IDT vector `0x30` is installed and `init_count > 0`.
     unsafe {
@@ -766,19 +838,28 @@ pub unsafe fn initialize_and_verify(
         lapic_write(LAPIC_REG_TIMER_INIT_COUNT, init_count);
     }
 
-    let mut wakeups = 0u32;
-    while TIMER_IRQ_TICKS.load(Ordering::Acquire) < REQUIRED_VALIDATION_TICKS && wakeups < 32 {
+    let mut budget = BootIrqPollBudget::new(obs_before);
+    let mut verified_timer_irqs = 0;
+    while TIMER_IRQ_TICKS.load(Ordering::Acquire) < REQUIRED_VALIDATION_TICKS {
+        if budget.expired(prev_obs) {
+            break;
+        }
+        let ticks_before = TIMER_IRQ_TICKS.load(Ordering::Acquire);
         let mut snap = IrqGprSnapshot::default();
-        // SAFETY: `IDT` and guarded stacks are active; `malrynth_halt_for_irq_preserving_gprs`
-        // executes `sti; hlt; cli` and saves all 15 GPRs + `RSP`.
+        // SAFETY: IDT and guarded stacks are active. The assembly opens a finite IRQ window
+        // with all 15 GPR sentinels live, snapshots GPRs and RSP, and returns with IF == 0.
         unsafe {
-            malrynth_halt_for_irq_preserving_gprs(&raw mut snap);
+            malrynth_poll_irq_preserving_gprs(&raw mut snap);
         }
         if !verify_gpr_snapshot(&snap) {
             // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
             unsafe { mask_periodic_timer() };
             return Err(ApicInitError::LiveTimerValidationFailed);
         }
+        // IF is clear outside the assembly. Only count ticks that occurred while the
+        // sentinel GPRs and saved RSP were live, never an empty observation window.
+        let ticks_after = TIMER_IRQ_TICKS.load(Ordering::Acquire);
+        verified_timer_irqs += ticks_after.saturating_sub(ticks_before);
         let Some(cur_obs) = monotonic_now() else {
             // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
             unsafe { mask_periodic_timer() };
@@ -797,19 +878,21 @@ pub unsafe fn initialize_and_verify(
             return Err(ApicInitError::LiveTimerValidationFailed);
         }
         prev_obs = cur_obs;
-        wakeups += 1;
     }
 
-    // Mask periodic LVT Timer cleanly now that `IF == 0` and verify `ISR[0x30] == 0`.
-    let isr_stuck = unsafe {
+    // Snapshot evidence before draining any IRQ accepted just before the timer was masked.
+    let delivered_timer_irqs = verified_timer_irqs;
+    let obs_after = monotonic_now();
+    // SAFETY: timer route and IDT are live, and interrupt delivery is stopped before drain.
+    let drained = unsafe {
         mask_periodic_timer();
-        lapic_is_in_service(LAPIC_TIMER_VECTOR)
+        drain_boot_vector(LAPIC_TIMER_VECTOR, || {
+            (lapic_read(LAPIC_REG_LVT_TIMER) & (1 << 12)) != 0
+        })
     };
+    let obs_after = obs_after.ok_or(ApicInitError::LiveTimerValidationFailed)?;
 
-    let delivered_timer_irqs = TIMER_IRQ_TICKS.load(Ordering::Acquire);
-    let obs_after = monotonic_now().ok_or(ApicInitError::LiveTimerValidationFailed)?;
-
-    if isr_stuck
+    if !drained
         || delivered_timer_irqs < REQUIRED_VALIDATION_TICKS
         || ERROR_IRQ_COUNT.load(Ordering::Acquire) != 0
         || obs_after.delta_ticks <= obs_before.delta_ticks

@@ -110,6 +110,25 @@ if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree >/d
 fi
 rm -f "$SECURITY_REPO/.env"
 
+# Ignore only the generated roots, not same-named directories inside the source tree.
+mkdir -p "$SECURITY_REPO/build" "$SECURITY_REPO/project/build"
+printf 'preview placeholder\n' > "$SECURITY_REPO/build/.env"
+if ! MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree >/dev/null 2>&1; then
+    echo 'worktree security audit reported a checkout-root generated file' >&2
+    exit 1
+fi
+printf 'preview placeholder\n' > "$SECURITY_REPO/project/build/.env"
+if nested_scan=$(MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree 2>&1); then
+    echo 'worktree security audit missed an ignored credential-sensitive filename in the source tree' >&2
+    exit 1
+fi
+if ! grep -Fq 'project/build/.env (filename indicates credential material)' <<< "$nested_scan"; then
+    printf '%s\n' "$nested_scan" >&2
+    echo 'worktree security audit failed for an unexpected reason' >&2
+    exit 1
+fi
+rm -f "$SECURITY_REPO/build/.env" "$SECURITY_REPO/project/build/.env"
+
 printf '%s\n' "$credential" > "$SECURITY_REPO/staged.txt"
 git -C "$SECURITY_REPO" add staged.txt
 if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev/null 2>&1; then
@@ -153,5 +172,61 @@ if git -C "$SECURITY_REPO" diff --cached --check >/dev/null 2>&1; then
     echo 'staged polish audit missed a whitespace error' >&2
     exit 1
 fi
+
+# Scanner distinguishes an incomplete scan from a match and never reports clean
+# when its inventory or object reader fails. Use a disposable repository and
+# inject command failures, not real credentials or unreadable user files.
+scanner="$ROOT/tools/scan-secrets"
+real_git=$(command -v git)
+mock_bin="$TEMP/mock-scanner-bin"
+mkdir -p "$mock_bin"
+cat >"$mock_bin/git" <<'GIT'
+#!/usr/bin/env bash
+if [[ "$1" == "$MOCK_SCAN_GIT_FAIL" ]]; then exit 67; fi
+if [[ "$1" == cat-file && "${2:-}" == blob && "$MOCK_SCAN_GIT_FAIL" == blob ]]; then
+    exit 68
+fi
+exec "$MOCK_REAL_GIT" "$@"
+GIT
+chmod +x "$mock_bin/git"
+
+assert_scan_incomplete() {
+    local expected="$1" rc=0 output
+    shift
+    output=$("$@" 2>&1) || rc=$?
+    if [[ "$rc" != 2 || "$output" != *"$expected"* || "$output" == *'no secrets detected'* ]]; then
+        printf 'expected incomplete scan, got exit %s: %s\n' "$rc" "$output" >&2
+        exit 1
+    fi
+}
+
+assert_scan_incomplete 'cannot enumerate worktree paths' \
+    env PATH="$mock_bin:$PATH" MOCK_REAL_GIT="$real_git" MOCK_SCAN_GIT_FAIL=ls-files \
+    MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$scanner" --worktree
+assert_scan_incomplete 'could not read or scan whitespace.txt' \
+    env PATH="$mock_bin:$PATH" MOCK_REAL_GIT="$real_git" MOCK_SCAN_GIT_FAIL=blob \
+    MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$scanner" --staged
+assert_scan_incomplete 'cannot enumerate history objects' \
+    env PATH="$mock_bin:$PATH" MOCK_REAL_GIT="$real_git" MOCK_SCAN_GIT_FAIL=rev-list \
+    MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$scanner" --history
+
+# Git emits literal NUL-delimited paths regardless of core.quotePath.
+# A legal spaced filename must be scanned from index bytes.
+quoted_path='spaced filename.txt'
+printf '%s\n' "$credential" >"$SECURITY_REPO/$quoted_path"
+git -C "$SECURITY_REPO" add -- "$quoted_path"
+rc=0
+output=$(MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$scanner" --staged 2>&1) || rc=$?
+[[ "$rc" == 1 && "$output" == *'matches /'* && "$output" != *"$credential"* ]]
+
+# A history scan requires a complete reachable history and reports only paths,
+# object IDs and pattern classes, never matching bytes.
+git -C "$SECURITY_REPO" commit -q -m 'inert scanner fixture'
+rc=0
+output=$(MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$scanner" --history 2>&1) || rc=$?
+[[ "$rc" == 1 && "$output" == *'potential secret: blob '* && "$output" != *"$credential"* ]]
+git clone -q --depth=1 "file://$SECURITY_REPO" "$TEMP/shallow-scanner"
+assert_scan_incomplete 'history checkout is shallow' \
+    env MALRYNTH_SCAN_ROOT="$TEMP/shallow-scanner" "$scanner" --history
 
 echo 'engineering tool regressions passed'
