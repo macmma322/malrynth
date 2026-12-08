@@ -466,7 +466,11 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     // SAFETY: M1C has installed the 256-entry IDT and guarded stacks, `RFLAGS.IF == 0`, and
     // `ctx.xapic_mmio_virt` maps the 4 KiB `IA32_APIC_BASE` frame `MmioUncached` disjoint from RAM.
     let m1d_time = match unsafe {
-        arch::x86_64::apic::initialize_and_verify(ctx.max_phys_bits, ctx.xapic_mmio_virt)
+        arch::x86_64::apic::initialize_and_verify(
+            ctx.max_phys_bits,
+            ctx.xapic_mmio_virt,
+            &ctx.boot_madt,
+        )
     } {
         Ok(state) => state,
         Err(error) => {
@@ -522,6 +526,13 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         m1d_time.calibration.spread_ppm
     );
     println!(
+        "  clock reference: lapic_source={} enumerated_lapic_hz={:?} pit_tsc_hz={:?} pit_lapic_hz={:?}",
+        m1d_time.calibration.lapic_source.as_str(),
+        m1d_time.calibration.enumerated_lapic_hz,
+        m1d_time.calibration.pit_tsc_hz,
+        m1d_time.calibration.pit_lapic_hz
+    );
+    println!(
         "  timer validation: delivered_irqs={} gpr15_irq_preserved=true eoi_isr_clear=true measured_ns={:?} nominal_ns={}",
         m1d_time.delivered_timer_irqs,
         m1d_time.measured_window_nanos,
@@ -573,25 +584,6 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     }
 
     let madt = &ctx.boot_madt;
-    if madt.local_apics().is_empty() {
-        println!("FATAL: MADT contains no usable Local APIC entries");
-        fatal_post_cr3_halt(
-            "M1E ACPI MADT TOPOLOGY REJECTED",
-            "MADT CONTAINS NO USABLE LOCAL APIC PROCESSOR ENTRIES",
-        );
-    }
-    if let malrynth_kernel::interrupts::ApicOperatingMode::XApicMmio { phys_base } = m1d_time.mode
-        && madt.local_apic_phys != phys_base
-    {
-        println!(
-            "FATAL: MADT Local APIC base {:#018x} disagrees with IA32_APIC_BASE {phys_base:#018x}",
-            madt.local_apic_phys
-        );
-        fatal_post_cr3_halt(
-            "M1E ACPI MADT TOPOLOGY REJECTED",
-            "MADT LOCAL APIC BASE DISAGREES WITH IA32_APIC_BASE MSR",
-        );
-    }
     for io_apic in madt.io_apics() {
         if ctx
             .direct_map

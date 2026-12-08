@@ -42,8 +42,6 @@ pub struct TimeCapabilities {
 pub enum CalibrationSource {
     /// `CPUID.15H` nominal core crystal clock + TSC/crystal ratio (`ECX != 0`).
     Cpuid15hCrystal,
-    /// `CPUID.15H` ratio paired with `CPUID.16H` nominal processor MHz when `15H:ECX == 0`.
-    Cpuid15h16hRatio,
     /// Hypervisor timing leaf `CPUID.40000010H` (`EAX = TSC kHz`, `EBX = APIC bus kHz`).
     Hypervisor40000010h,
     /// Multi-window hardware reference measurement against 8254 PIT Channel 2 (`1,193,182 Hz`).
@@ -58,7 +56,6 @@ impl CalibrationSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cpuid15hCrystal => "cpuid-0x15-crystal",
-            Self::Cpuid15h16hRatio => "cpuid-0x15-0x16",
             Self::Hypervisor40000010h => "cpuid-0x40000010-hv",
             Self::PitChannel2 => "pit-ch2-1193182hz",
             Self::Uncalibrated => "uncalibrated",
@@ -69,69 +66,57 @@ impl CalibrationSource {
 /// Validated frequency calibration outcome for M1D.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimeCalibration {
-    /// Authoritative calibration mechanism (or `Uncalibrated`).
+    /// Selected TSC source (or `Uncalibrated`).
     pub source: CalibrationSource,
+    /// Selected LAPIC timer rate source, which can differ from the TSC source.
+    pub lapic_source: CalibrationSource,
     /// Calibrated TSC frequency in Hz (`None` when uncalibrated).
     pub tsc_hz: Option<u64>,
     /// Calibrated Local APIC timer tick rate in Hz at the configured divider (`None` if unknown).
     pub lapic_timer_hz: Option<u64>,
     /// Multi-sample window spread in parts-per-million (`0` for architectural CPUID leaves).
     pub spread_ppm: u32,
+    /// Enumerated divided LAPIC rate for comparison against a PIT measurement.
+    pub enumerated_lapic_hz: Option<u64>,
+    /// Separately measured PIT comparison for TSC when available.
+    pub pit_tsc_hz: Option<u64>,
+    /// Separately measured PIT comparison for the divided LAPIC timer when available.
+    pub pit_lapic_hz: Option<u64>,
 }
 
 impl TimeCalibration {
     /// Explicit uncalibrated fallback — never invents synthetic Hz numbers.
     pub const UNCALIBRATED: Self = Self {
         source: CalibrationSource::Uncalibrated,
+        lapic_source: CalibrationSource::Uncalibrated,
         tsc_hz: None,
         lapic_timer_hz: None,
         spread_ppm: 0,
+        enumerated_lapic_hz: None,
+        pit_tsc_hz: None,
+        pit_lapic_hz: None,
     };
 }
 
-/// Computes `tsc_hz` from `CPUID.15H` (`denom`, `numer`, `crystal_hz`) and optional `CPUID.16H`
-/// (`base_mhz`), returning `None` if fields are zero or out of plausible bounds.
+/// Decodes Intel CPUID.15H clock data. CPUID.16H base MHz is display-only, not a TSC reference.
 #[must_use]
-pub const fn decode_cpuid_15h_16h(
-    denom: u32,
-    numer: u32,
-    crystal_hz: u32,
-    base_mhz_16h: Option<u32>,
-) -> Option<(CalibrationSource, u64, Option<u64>)> {
-    if denom == 0 || numer == 0 {
+pub const fn decode_cpuid_15h(denom: u32, numer: u32, crystal_hz: u32) -> Option<(u64, Option<u64>)> {
+    if denom == 0 || numer == 0 || crystal_hz == 0 {
         return None;
     }
-    if crystal_hz != 0 {
-        let tsc_u128 = (crystal_hz as u128) * (numer as u128) / (denom as u128);
-        if tsc_u128 < MIN_PLAUSIBLE_TSC_HZ as u128 || tsc_u128 > MAX_PLAUSIBLE_TSC_HZ as u128 {
-            return None;
-        }
-        // Per Intel SDM Vol. 3A §10.5.4, when `CPUID.15H:ECX` reports the nominal core crystal
-        // clock, the Local APIC timer runs at `crystal_hz / divider` (`16`). Callers still prefer
-        // direct PIT measurement when available and use `crystal_lapic` when legacy PIT is absent.
-        let raw_lapic = (crystal_hz as u64) / 16;
-        let crystal_lapic = if raw_lapic >= MIN_PLAUSIBLE_LAPIC_TIMER_HZ
-            && raw_lapic <= MAX_PLAUSIBLE_LAPIC_TIMER_HZ
-        {
-            Some(raw_lapic)
+    let tsc_hz = (crystal_hz as u128) * (numer as u128) / (denom as u128);
+    if tsc_hz < MIN_PLAUSIBLE_TSC_HZ as u128 || tsc_hz > MAX_PLAUSIBLE_TSC_HZ as u128 {
+        return None;
+    }
+    // Intel SDM Vol. 3A: the enumerated crystal divided by the programmed divider.
+    let lapic_hz = (crystal_hz as u64) / 16;
+    let lapic_hz =
+        if lapic_hz >= MIN_PLAUSIBLE_LAPIC_TIMER_HZ && lapic_hz <= MAX_PLAUSIBLE_LAPIC_TIMER_HZ {
+            Some(lapic_hz)
         } else {
             None
         };
-        return Some((
-            CalibrationSource::Cpuid15hCrystal,
-            tsc_u128 as u64,
-            crystal_lapic,
-        ));
-    }
-    if let Some(mhz) = base_mhz_16h
-        && mhz > 0
-    {
-        let tsc_hz = (mhz as u64).saturating_mul(1_000_000);
-        if tsc_hz >= MIN_PLAUSIBLE_TSC_HZ && tsc_hz <= MAX_PLAUSIBLE_TSC_HZ {
-            return Some((CalibrationSource::Cpuid15h16hRatio, tsc_hz, None));
-        }
-    }
-    None
+    Some((tsc_hz as u64, lapic_hz))
 }
 
 /// Decodes hypervisor timing leaf `CPUID.40000010H` (`eax = tsc_khz`, `ebx = apic_bus_khz`),
@@ -161,9 +146,17 @@ pub const fn decode_hypervisor_freq_leaf(
     };
     Some(TimeCalibration {
         source: CalibrationSource::Hypervisor40000010h,
+        lapic_source: if lapic_timer_hz.is_some() {
+            CalibrationSource::Hypervisor40000010h
+        } else {
+            CalibrationSource::Uncalibrated
+        },
         tsc_hz: Some(tsc_hz),
         lapic_timer_hz,
         spread_ppm: 0,
+        enumerated_lapic_hz: lapic_timer_hz,
+        pit_tsc_hz: None,
+        pit_lapic_hz: None,
     })
 }
 
@@ -253,23 +246,41 @@ pub struct MonotonicObservation {
     pub elapsed_nanos: Option<u64>,
 }
 
-/// Bounds a boot-time interrupt poll independently of whether that interrupt arrives.
-#[must_use]
-pub const fn irq_validation_wait_expired(
+/// Deadline for finite boot IRQ windows; the fallback poll budget counts only stalled samples.
+pub struct BootIrqPollBudget {
     start: MonotonicObservation,
-    now: MonotonicObservation,
-    polls: u32,
-) -> bool {
-    const MAX_WAIT_NANOS: u64 = 500_000_000;
-    const MAX_WAIT_TSC_CYCLES: u64 = 1_500_000_000;
-    const MAX_POLLS: u32 = 2_000_000;
+    last_ticks: u64,
+    stalled_polls: u32,
+}
 
-    if polls >= MAX_POLLS {
-        return true;
+impl BootIrqPollBudget {
+    /// Starts a validation or drain interval on the initialized boot clock.
+    #[must_use]
+    pub const fn new(start: MonotonicObservation) -> Self {
+        Self {
+            start,
+            last_ticks: start.delta_ticks,
+            stalled_polls: 0,
+        }
     }
-    match (start.elapsed_nanos, now.elapsed_nanos) {
-        (Some(start), Some(now)) => now.saturating_sub(start) >= MAX_WAIT_NANOS,
-        _ => now.delta_ticks.saturating_sub(start.delta_ticks) >= MAX_WAIT_TSC_CYCLES,
+
+    /// Stops at the elapsed deadline, or if the counter stops progressing.
+    pub fn expired(&mut self, now: MonotonicObservation) -> bool {
+        const MAX_WAIT_NANOS: u64 = 500_000_000;
+        const MAX_WAIT_TSC_CYCLES: u64 = 1_500_000_000;
+        const MAX_STALLED_POLLS: u32 = 2_000_000;
+
+        if now.delta_ticks > self.last_ticks {
+            self.last_ticks = now.delta_ticks;
+            self.stalled_polls = 0;
+        } else {
+            self.stalled_polls = self.stalled_polls.saturating_add(1);
+        }
+        let elapsed = match (self.start.elapsed_nanos, now.elapsed_nanos) {
+            (Some(start), Some(now)) => now.saturating_sub(start) >= MAX_WAIT_NANOS,
+            _ => now.delta_ticks.saturating_sub(self.start.delta_ticks) >= MAX_WAIT_TSC_CYCLES,
+        };
+        elapsed || self.stalled_polls >= MAX_STALLED_POLLS
     }
 }
 
@@ -382,22 +393,35 @@ mod tests {
             elapsed_nanos: Some(500_000_200),
             ..within
         };
-        assert!(!irq_validation_wait_expired(start, within, 42));
-        assert!(irq_validation_wait_expired(start, deadline, 42));
-        assert!(irq_validation_wait_expired(start, within, 2_000_000));
+        let mut budget = BootIrqPollBudget::new(start);
+        assert!(!budget.expired(within));
+        assert!(budget.expired(deadline));
+
+        let mut budget = BootIrqPollBudget::new(start);
+        for ticks in 101..=2_000_101 {
+            assert!(!budget.expired(MonotonicObservation {
+                delta_ticks: ticks,
+                elapsed_nanos: Some(ticks),
+            }));
+        }
+        budget.stalled_polls = 1_999_999;
+        assert!(budget.expired(MonotonicObservation {
+            delta_ticks: 2_000_101,
+            elapsed_nanos: Some(2_000_101),
+        }));
 
         let uncalibrated = MonotonicObservation {
             delta_ticks: 1_500_000_100,
             elapsed_nanos: None,
         };
-        assert!(irq_validation_wait_expired(start, uncalibrated, 42));
+        assert!(BootIrqPollBudget::new(start).expired(uncalibrated));
     }
 
     #[test]
     fn cpuid_and_pit_calibration_helpers_reject_zero_and_compute_exact_rates() {
-        assert_eq!(decode_cpuid_15h_16h(0, 100, 24_000_000, None), None);
-        let (src, hz, lapic_hz) = decode_cpuid_15h_16h(2, 250, 24_000_000, None).unwrap();
-        assert_eq!(src, CalibrationSource::Cpuid15hCrystal);
+        assert_eq!(decode_cpuid_15h(0, 100, 24_000_000), None);
+        assert_eq!(decode_cpuid_15h(2, 250, 0), None);
+        let (hz, lapic_hz) = decode_cpuid_15h(2, 250, 24_000_000).unwrap();
         assert_eq!(hz, 3_000_000_000);
         assert_eq!(lapic_hz, Some(1_500_000));
 

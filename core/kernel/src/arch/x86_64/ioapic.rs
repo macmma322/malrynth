@@ -4,17 +4,18 @@
 //! all pure version, GSI-range, destination-APIC, and source-override validation logic lives in
 //! host-tested [`malrynth_kernel::interrupts`].
 
-use crate::arch::x86_64::{disable_interrupts, outb};
+use crate::arch::x86_64::{apic, disable_interrupts, outb};
 use crate::println;
-use core::arch::asm;
 use malrynth_kernel::acpi::{MAX_MADT_IO_APICS, MadtTopology};
 use malrynth_kernel::interrupts::{
     GsiRange, IOAPIC_REDIR_BASE, IOAPIC_REDIR_MASK, IOAPIC_ROUTED_VECTOR, IoApicValidationError,
     decode_ioapic_version, encode_ioapic_masked_unused, encode_ioapic_redirection_entry,
-    resolve_isa_irq_route, validate_gsi_ranges, validate_ioapic_destination,
+    ioapic_route_matches, resolve_isa_irq_route, validate_gsi_ranges, validate_ioapic_destination,
+    validate_ioapic_identity,
 };
-use malrynth_kernel::time::irq_validation_wait_expired;
+use malrynth_kernel::time::BootIrqPollBudget;
 
+const IOAPIC_REG_ID: u32 = 0x00;
 const IOAPIC_REG_VERSION: u32 = 0x01;
 const PIT_MODE_CMD: u16 = 0x43;
 const PIT_CH0_DATA: u16 = 0x40;
@@ -119,6 +120,9 @@ pub unsafe fn initialize_and_verify(
         // SAFETY: `base` is mapped `MmioUncached` (`4 KiB`) in the Explicit MMIO Window.
         let raw_version = unsafe { ioapic_read(base, IOAPIC_REG_VERSION) };
         let (_ver, max_entry) = decode_ioapic_version(raw_version)?;
+        // SAFETY: this is a validated I/O APIC mapping and ID is an indirect register.
+        let raw_id = unsafe { ioapic_read(base, IOAPIC_REG_ID) };
+        validate_ioapic_identity(raw_id, io_apic.io_apic_id)?;
         let end = io_apic
             .gsi_base
             .checked_add(max_entry)
@@ -162,75 +166,83 @@ pub unsafe fn initialize_and_verify(
     )?;
     let base = mmio_virt[controller_index].unwrap();
 
-    // Write order: ensure low dword is masked, program high destination dword, then write unmasked
-    // low dword so a half-written redirection entry can never fire to a stale destination.
-    // SAFETY: `entry` lies within `0..capacities[controller_index]` and `IF == 0`.
+    let low_reg = IOAPIC_REDIR_BASE + entry * 2;
+    let low_masked = low_unmasked | IOAPIC_REDIR_MASK;
+    // SAFETY: index fits the validated controller; leave the route masked through setup.
     unsafe {
-        ioapic_write(
-            base,
-            IOAPIC_REDIR_BASE + entry * 2,
-            low_unmasked | IOAPIC_REDIR_MASK,
-        );
-        ioapic_write(base, IOAPIC_REDIR_BASE + entry * 2 + 1, high);
-        ioapic_write(base, IOAPIC_REDIR_BASE + entry * 2, low_unmasked);
-        let readback_low = ioapic_read(base, IOAPIC_REDIR_BASE + entry * 2);
-        let readback_high = ioapic_read(base, IOAPIC_REDIR_BASE + entry * 2 + 1);
-        if (readback_low & IOAPIC_REDIR_MASK) != 0
-            || (readback_low & 0xFF) != u32::from(IOAPIC_ROUTED_VECTOR)
-            || (readback_high >> 24) != u32::from(dest_apic_u8)
-        {
-            ioapic_write(base, IOAPIC_REDIR_BASE + entry * 2, masked_low);
+        ioapic_write(base, low_reg, low_masked);
+        ioapic_write(base, low_reg + 1, high);
+        let observed = (ioapic_read(base, low_reg), ioapic_read(base, low_reg + 1));
+        if !ioapic_route_matches((low_masked, high), observed) {
+            quiesce_routed_pit_and_entry(base, entry, low_unmasked);
             return Err(IoApicError::ReadbackMismatch);
+        }
+        // An IRQ already accepted by the LAPIC is not undone by the I/O APIC mask.
+        if apic::vector_outstanding(IOAPIC_ROUTED_VECTOR) {
+            quiesce_routed_pit_and_entry(base, entry, low_unmasked);
+            return Err(IoApicError::RoutedInterruptInServiceOrError);
         }
     }
 
-    crate::arch::x86_64::apic::reset_ioapic_irq_count();
-    let error_baseline = crate::arch::x86_64::apic::error_irq_count();
-    let Some(start_obs) = crate::arch::x86_64::apic::monotonic_now() else {
-        // SAFETY: the route is armed; restore IF == 0 and mask the route before returning.
-        unsafe { quiesce_routed_pit_and_entry(base, entry, low_unmasked) };
+    apic::reset_ioapic_irq_count();
+    let error_baseline = apic::error_irq_count();
+    let Some(start_obs) = apic::monotonic_now() else {
         return Err(IoApicError::RoutedInterruptTimeout);
     };
+    let mut budget = BootIrqPollBudget::new(start_obs);
 
-    // Program PIT channel 0 at ~100 Hz (Mode 2 rate generator) while IF == 0. Check the
-    // deadline between finite IRQ windows; the route under test must not provide the wakeup.
-    // SAFETY: ports `0x43`/`0x40` are the architectural 8254 Channel 0 registers.
+    // Configure the ~100 Hz PIT with IF == 0 and the route masked, then unmask and verify.
+    // SAFETY: these are defined 8254 ports and the route index is in the validated table.
     unsafe {
         outb(PIT_MODE_CMD, 0x34);
         outb(PIT_CH0_DATA, (PIT_RELOAD_100HZ & 0xFF) as u8);
         outb(PIT_CH0_DATA, (PIT_RELOAD_100HZ >> 8) as u8);
-    }
-
-    let mut polls = 0;
-    while crate::arch::x86_64::apic::ioapic_irq_count() < MAX_ROUTED_IRQ_TICKS {
-        let now = crate::arch::x86_64::apic::monotonic_now();
-        if now.is_none_or(|now| irq_validation_wait_expired(start_obs, now, polls)) {
-            // SAFETY: mask the route and quiesce PIT Ch0 before returning timeout error.
-            unsafe { quiesce_routed_pit_and_entry(base, entry, low_unmasked) };
-            return Err(IoApicError::RoutedInterruptTimeout);
+        ioapic_write(base, low_reg, low_unmasked);
+        let observed = (ioapic_read(base, low_reg), ioapic_read(base, low_reg + 1));
+        if !ioapic_route_matches((low_unmasked, high), observed) {
+            quiesce_routed_pit_and_entry(base, entry, low_unmasked);
+            return Err(IoApicError::ReadbackMismatch);
         }
-        // SAFETY: IDT vector 0x31 and the LAPIC are active with a guarded stack. NOP consumes
-        // the STI shadow so pending IRQs can run; CLI restores IF == 0 without requiring an IRQ.
-        unsafe { asm!("sti", "nop", "pause", "cli") };
-        polls += 1;
     }
 
-    // SAFETY: stop PIT Ch0, mask the routed redirection entry, and verify clean `ISR` + `LVT_ERROR`.
-    unsafe {
+    while apic::ioapic_irq_count() < MAX_ROUTED_IRQ_TICKS {
+        if apic::monotonic_now().is_none_or(|now| budget.expired(now)) {
+            break;
+        }
+        // SAFETY: both APICs and guarded interrupt dispatch have been initialized, IF is clear.
+        unsafe { apic::poll_boot_irqs() };
+    }
+
+    // Snapshot evidence before draining any IRQ accepted before the source was masked.
+    let delivered_irqs = apic::ioapic_irq_count();
+    // SAFETY: mask the validated route before stopping PIT; dispatch any accepted IRQ normally.
+    let (masked, drained) = unsafe {
         quiesce_routed_pit_and_entry(base, entry, low_unmasked);
-        if crate::arch::x86_64::apic::vector_in_service(IOAPIC_ROUTED_VECTOR)
-            || crate::arch::x86_64::apic::error_irq_count() != error_baseline
-        {
-            return Err(IoApicError::RoutedInterruptInServiceOrError);
-        }
+        let masked = ioapic_read(base, low_reg) & IOAPIC_REDIR_MASK != 0;
+        let drained = masked
+            && apic::drain_boot_vector(IOAPIC_ROUTED_VECTOR, || {
+                // Delivery Status (bit 12) is meaningful for edge; Remote IRR (bit 14) is not.
+                (ioapic_read(base, low_reg) & (1 << 12)) != 0
+            });
+        (masked, drained)
+    };
+    if !masked {
+        return Err(IoApicError::ReadbackMismatch);
     }
+    if !drained || apic::error_irq_count() != error_baseline {
+        return Err(IoApicError::RoutedInterruptInServiceOrError);
+    }
+    if delivered_irqs < MAX_ROUTED_IRQ_TICKS {
+        return Err(IoApicError::RoutedInterruptTimeout);
+    }
+
     println!(
         "  ioapic routing: controllers={} routed_gsi={} vector={:#04x} dest_apic={} delivered_irqs={}",
         io_apics.len(),
         gsi,
         IOAPIC_ROUTED_VECTOR,
         dest_apic_u8,
-        crate::arch::x86_64::apic::ioapic_irq_count()
+        delivered_irqs
     );
     Ok(())
 }

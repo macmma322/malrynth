@@ -103,8 +103,10 @@ pub struct MadtLocalApic {
     pub acpi_processor_uid: u32,
     /// Hardware APIC ID (8-bit for Type 0; 32-bit for Type 9 x2APIC).
     pub apic_id: u32,
-    /// Whether this logical processor is usable (`Enabled` bit 0 or `Online Capable` bit 1).
-    pub usable: bool,
+    /// Firmware marks this logical processor enabled at boot (MADT processor flag bit 0).
+    pub enabled: bool,
+    /// A disabled processor can be enabled later by the OS (flag bit 1, ACPI 6.3+).
+    pub online_capable: bool,
     /// Whether this record originated from a Type 9 x2APIC structure.
     pub is_x2apic: bool,
 }
@@ -113,7 +115,8 @@ impl MadtLocalApic {
     const EMPTY: Self = Self {
         acpi_processor_uid: 0,
         apic_id: 0,
-        usable: false,
+        enabled: false,
+        online_capable: false,
         is_x2apic: false,
     };
 }
@@ -573,8 +576,10 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                 let uid = u32::from(rec[2]);
                 let apic_id = u32::from(rec[3]);
                 let lapic_flags = read_u32_le(rec, 4)?;
-                let usable = (lapic_flags & 0x3) != 0;
-                if usable {
+                let enabled = (lapic_flags & 1) != 0;
+                // Online Capable is reserved when Enabled is set. Do not use it to route.
+                let online_capable = !enabled && (lapic_flags & 2) != 0;
+                if enabled || online_capable {
                     // 0xFF is the xAPIC physical broadcast ID and is invalid as an enabled Type 0
                     // unicast APIC ID (ACPI §5.2.12.2 / Intel SDM Vol. 3A §10.4.6).
                     if apic_id == 0xFF {
@@ -594,7 +599,8 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                     topo.local_apics[topo.local_apic_count] = MadtLocalApic {
                         acpi_processor_uid: uid,
                         apic_id,
-                        usable,
+                        enabled,
+                        online_capable,
                         is_x2apic: false,
                     };
                     topo.local_apic_count += 1;
@@ -725,8 +731,10 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                 let apic_id = read_u32_le(rec, 4)?;
                 let lapic_flags = read_u32_le(rec, 8)?;
                 let uid = read_u32_le(rec, 12)?;
-                let usable = (lapic_flags & 0x3) != 0;
-                if usable {
+                let enabled = (lapic_flags & 1) != 0;
+                // Online Capable is reserved when Enabled is set. Do not use it to route.
+                let online_capable = !enabled && (lapic_flags & 2) != 0;
+                if enabled || online_capable {
                     if apic_id == u32::MAX {
                         return Err(AcpiError::InvalidApicAddress);
                     }
@@ -744,7 +752,8 @@ pub fn parse_madt_bytes(data: &[u8], max_phys_bits: u8) -> Result<MadtTopology, 
                     topo.local_apics[topo.local_apic_count] = MadtLocalApic {
                         acpi_processor_uid: uid,
                         apic_id,
-                        usable,
+                        enabled,
+                        online_capable,
                         is_x2apic: true,
                     };
                     topo.local_apic_count += 1;

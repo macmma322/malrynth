@@ -58,6 +58,8 @@ pub const LAPIC_REG_EOI: u32 = 0x0B0;
 pub const LAPIC_REG_SVR: u32 = 0x0F0;
 /// In-Service Register (`ISR`) base offset (`0x100..=0x170`, eight 32-bit words).
 pub const LAPIC_REG_ISR_BASE: u32 = 0x100;
+/// Interrupt Request Register (`IRR`) base offset (`0x200..=0x270`, eight 32-bit words).
+pub const LAPIC_REG_IRR_BASE: u32 = 0x200;
 /// Error Status Register (`ESR`) offset.
 pub const LAPIC_REG_ESR: u32 = 0x280;
 /// LVT Corrected Machine Check Interrupt (`CMCI`) offset.
@@ -129,6 +131,14 @@ pub enum ApicValidationError {
     ReservedBitsSet,
     /// `IA32_APIC_BASE` physical base is zero or exceeds `1 << max_phys_bits`.
     InvalidMmioPhysicalBase,
+    /// Local APIC version does not expose the integrated timer, LINT and error LVTs.
+    MissingRequiredLocalApicRegisters,
+    /// Boot execution is not on the BSP or its ID is not in the enabled MADT set.
+    InvalidBootProcessorIdentity,
+    /// The MADT xAPIC address disagrees with the architectural MSR.
+    MadtLocalApicBaseMismatch,
+    /// The firmware left local APIC requests pending or in service at handoff.
+    OutstandingFirmwareInterrupts,
 }
 
 /// Validates `IA32_APIC_BASE` against CPUID capabilities and `MAXPHYADDR`.
@@ -304,12 +314,31 @@ pub const fn encode_lvt_timer(vector: u8, periodic: bool, masked: bool) -> Optio
     Some(val)
 }
 
-/// Extracts `(version, max_lvt_entry)` from the raw 32-bit Local APIC Version Register.
-#[must_use]
-pub const fn decode_lapic_version(raw_version: u32) -> (u8, u8) {
+/// Validates the integrated Local APIC version and minimum four required LVT entries.
+pub const fn decode_lapic_version(raw_version: u32) -> Result<(u8, u8), ApicValidationError> {
     let version = (raw_version & 0xFF) as u8;
     let max_lvt = ((raw_version >> 16) & 0xFF) as u8;
-    (version, max_lvt)
+    if version < 0x10 || version == 0xFF || max_lvt < 3 || max_lvt == 0xFF {
+        return Err(ApicValidationError::MissingRequiredLocalApicRegisters);
+    }
+    Ok((version, max_lvt))
+}
+
+/// Checks the BSP identity against the processors enabled for this boot.
+pub fn validate_bsp_identity(
+    topology: &MadtTopology,
+    is_bsp: bool,
+    apic_id: u32,
+) -> Result<(), ApicValidationError> {
+    if !is_bsp
+        || !topology
+            .local_apics()
+            .iter()
+            .any(|entry| entry.enabled && entry.apic_id == apic_id)
+    {
+        return Err(ApicValidationError::InvalidBootProcessorIdentity);
+    }
+    Ok(())
 }
 
 /// First 32-bit redirection register index in an 82093AA-compatible I/O APIC (`IOREDTBL0` low).
@@ -340,6 +369,8 @@ pub struct GsiRange {
 pub enum IoApicValidationError {
     /// `IOAPICVER` returned floating MMIO (`0`/`0xFFFFFFFF`) or an invalid redirection count.
     InvalidVersionOrCapacity,
+    /// The supported four-bit I/O APIC ID field does not match the MADT declaration.
+    ControllerIdentityMismatch,
     /// Inclusive GSI ranges wrapped `u32`, were inverted, or overlapped across controllers.
     OverlappingGsiRanges,
     /// Destination APIC ID is not present as an enabled processor in `MadtTopology`.
@@ -359,7 +390,7 @@ pub enum IoApicValidationError {
 /// Validates a raw 32-bit `IOAPICVER` register read, rejecting floating-bus `0xFFFF_FFFF` / `0`
 /// reads and bounding `max_redirection_entry` to `1..=119` so `0x10 + index * 2 + 1 <= 0xFF`.
 pub const fn decode_ioapic_version(raw_version: u32) -> Result<(u8, u32), IoApicValidationError> {
-    if raw_version == 0 || raw_version == u32::MAX || (raw_version & 0xFF) == 0xFF {
+    if raw_version & 0xFF == 0 || raw_version & 0xFF == 0xFF {
         return Err(IoApicValidationError::InvalidVersionOrCapacity);
     }
     let version = (raw_version & 0xFF) as u8;
@@ -368,6 +399,24 @@ pub const fn decode_ioapic_version(raw_version: u32) -> Result<(u8, u32), IoApic
         return Err(IoApicValidationError::InvalidVersionOrCapacity);
     }
     Ok((version, max_entry))
+}
+
+/// Checks the 82093AA-compatible I/O APIC identity against MADT without reprogramming it.
+pub const fn validate_ioapic_identity(raw_id: u32, madt_id: u8) -> Result<(), IoApicValidationError> {
+    if raw_id == u32::MAX || ((raw_id >> 24) & 0xF) != madt_id as u32 {
+        return Err(IoApicValidationError::ControllerIdentityMismatch);
+    }
+    Ok(())
+}
+
+/// Verifies programmed routing fields, ignoring dynamic delivery status and edge-mode Remote IRR.
+#[must_use]
+pub const fn ioapic_route_matches(expected: (u32, u32), observed: (u32, u32)) -> bool {
+    const LOW_PROGRAMMED: u32 =
+        0x0FFF | IOAPIC_REDIR_POLARITY_LOW | IOAPIC_REDIR_TRIGGER_LEVEL | IOAPIC_REDIR_MASK;
+    const DESTINATION: u32 = 0xFF00_0000;
+    (expected.0 & LOW_PROGRAMMED) == (observed.0 & LOW_PROGRAMMED)
+        && (expected.1 & DESTINATION) == (observed.1 & DESTINATION)
 }
 
 /// Validates that all discovered I/O APIC inclusive GSI ranges are non-inverted and pairwise disjoint.
@@ -385,7 +434,7 @@ pub fn validate_gsi_ranges(ranges: &[GsiRange]) -> Result<(), IoApicValidationEr
     Ok(())
 }
 
-/// Validates that `destination_apic_id` belongs to a usable processor in `topology` and fits in
+/// Validates that `destination_apic_id` belongs to an enabled processor in `topology` and fits in
 /// the 8-bit unicast physical destination field (`0..=254`, excluding `0xFF` broadcast).
 pub fn validate_ioapic_destination(
     topology: &MadtTopology,
@@ -394,7 +443,7 @@ pub fn validate_ioapic_destination(
     if !topology
         .local_apics()
         .iter()
-        .any(|cpu| cpu.usable && cpu.apic_id == destination_apic_id)
+        .any(|cpu| cpu.enabled && cpu.apic_id == destination_apic_id)
     {
         return Err(IoApicValidationError::DestinationNotInMadt);
     }
@@ -633,6 +682,19 @@ mod tests {
             Err(IoApicValidationError::InvalidVersionOrCapacity)
         );
         assert_eq!(decode_ioapic_version(0x0017_0020), Ok((0x20, 23)));
+        assert_eq!(validate_ioapic_identity(0x0300_8000, 3), Ok(()));
+        assert_eq!(
+            validate_ioapic_identity(0x0300_8000, 4),
+            Err(IoApicValidationError::ControllerIdentityMismatch)
+        );
+        let route = (u32::from(IOAPIC_ROUTED_VECTOR), 0x0300_0000);
+        assert!(ioapic_route_matches(route, (route.0 | (1 << 12), route.1)));
+        assert!(!ioapic_route_matches(route, (route.0 | (1 << 11), route.1)));
+        assert_eq!(decode_lapic_version(0x0005_0014), Ok((0x14, 5)));
+        assert_eq!(
+            decode_lapic_version(0x0002_0014),
+            Err(ApicValidationError::MissingRequiredLocalApicRegisters)
+        );
 
         // Overlapping vs adjacent GSI ranges.
         assert_eq!(
@@ -656,6 +718,8 @@ mod tests {
         madt[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
         // Type 0: CPU0 APIC ID 0
         madt.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        // Type 0: online-capable CPU2 is not boot-enabled.
+        madt.extend_from_slice(&[0, 8, 2, 2, 2, 0, 0, 0]);
         // Type 9: CPU1 x2APIC ID 0x102 (258)
         let mut t9 = [0u8; 16];
         t9[0] = 9;
@@ -683,6 +747,20 @@ mod tests {
         let ranges = [GsiRange { start: 0, end: 23 }];
 
         assert_eq!(validate_ioapic_destination(&topo, 0), Ok(0));
+        assert_eq!(validate_bsp_identity(&topo, true, 0), Ok(()));
+        assert!(
+            topo.local_apics()
+                .iter()
+                .any(|cpu| cpu.apic_id == 2 && cpu.online_capable)
+        );
+        assert_eq!(
+            validate_ioapic_destination(&topo, 2),
+            Err(IoApicValidationError::DestinationNotInMadt)
+        );
+        assert_eq!(
+            validate_bsp_identity(&topo, true, 2),
+            Err(ApicValidationError::InvalidBootProcessorIdentity)
+        );
         // Unlisted APIC ID 7 must be rejected.
         assert_eq!(
             validate_ioapic_destination(&topo, 7),
