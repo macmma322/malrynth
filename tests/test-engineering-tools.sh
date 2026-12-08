@@ -110,6 +110,25 @@ if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree >/d
 fi
 rm -f "$SECURITY_REPO/.env"
 
+# Ignore only the generated roots, not same-named directories inside the source tree.
+mkdir -p "$SECURITY_REPO/build" "$SECURITY_REPO/project/build"
+printf 'preview placeholder\n' > "$SECURITY_REPO/build/.env"
+if ! MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree >/dev/null 2>&1; then
+    echo 'worktree security audit reported a checkout-root generated file' >&2
+    exit 1
+fi
+printf 'preview placeholder\n' > "$SECURITY_REPO/project/build/.env"
+if nested_scan=$(MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --worktree 2>&1); then
+    echo 'worktree security audit missed an ignored credential-sensitive filename in the source tree' >&2
+    exit 1
+fi
+if ! grep -Fq 'project/build/.env (filename indicates credential material)' <<< "$nested_scan"; then
+    printf '%s\n' "$nested_scan" >&2
+    echo 'worktree security audit failed for an unexpected reason' >&2
+    exit 1
+fi
+rm -f "$SECURITY_REPO/build/.env" "$SECURITY_REPO/project/build/.env"
+
 printf '%s\n' "$credential" > "$SECURITY_REPO/staged.txt"
 git -C "$SECURITY_REPO" add staged.txt
 if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev/null 2>&1; then
