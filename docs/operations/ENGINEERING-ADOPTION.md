@@ -155,3 +155,10 @@ A subsequent PR #2 review on `554761f` raised 12 findings, all addressed on this
 After this branch is reviewed, begin M1D local APIC discovery and timer architecture on a fresh
 task claim. Keep M1E MADT topology as the dependency for I/O APIC routing and preserve the
 physical USB and firmware restrictions.
+
+### Claim host prerequisite
+
+Claim, release, and recovery require a working `flock` on the shared claim store.
+Hosts without it may inspect the project, but must not mutate claims through a
+different lock protocol. Use a configured claim host; do not install host tools
+as an implicit part of project adoption.

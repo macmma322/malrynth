@@ -64,6 +64,77 @@ if claim_in "$ONE" --release "$task_id" "$owner_one" >/dev/null 2>&1; then
 fi
 claim_in "$TWO" --release "$task_id" "$owner_two" >/dev/null
 
+# Two cooperating worktrees can race for a disposable task; exactly one owns it.
+claim_in "$ONE" "$task_id" "$owner_one" >"$TEMP/claim-one.log" 2>&1 &
+first=$!
+claim_in "$TWO" "$task_id" "$owner_two" >"$TEMP/claim-two.log" 2>&1 &
+second=$!
+won_one=0
+won_two=0
+if wait "$first"; then won_one=1; fi
+if wait "$second"; then won_two=1; fi
+[[ $((won_one + won_two)) == 1 ]]
+if (( won_one )); then
+    claim_in "$ONE" --release "$task_id" "$owner_one" >/dev/null
+else
+    claim_in "$TWO" --release "$task_id" "$owner_two" >/dev/null
+fi
+[[ ! -e "$claim_root/$task_id" ]]
+
+# Use a hermetic executable search path, not a workstation-wide PATH change.
+mkdir "$TEMP/no-lock-bin"
+ln -s "$(command -v git)" "$TEMP/no-lock-bin/git"
+missing_lock_root="$TEMP/no-lock-claims"
+without_lock() {
+    (
+        cd "$ONE"
+        PATH="$TEMP/no-lock-bin" MALRYNTH_CLAIM_DIR="$missing_lock_root" \
+            "$BASH" "$ROOT/tools/claim-task" "$@"
+    )
+}
+if without_lock no-lock owner-no-lock >"$TEMP/no-lock.log" 2>&1; then
+    echo 'claim succeeded without flock' >&2
+    exit 1
+fi
+grep -Fq 'claim operations require flock' "$TEMP/no-lock.log"
+[[ ! -e "$missing_lock_root" ]]
+mkdir "$missing_lock_root"
+printf 'owner=owner-no-lock\n' >"$missing_lock_root/no-lock"
+printf 'partial=true\n' >"$missing_lock_root/.other.owner-no-lock.tmp.test"
+for pair in '--release no-lock' '--recover other'; do
+    read -r op task <<<"$pair"
+    if without_lock "$op" "$task" owner-no-lock >"$TEMP/no-lock.log" 2>&1; then
+        echo "claim mutation succeeded without flock: $op" >&2
+        exit 1
+    fi
+    grep -Fq 'claim operations require flock' "$TEMP/no-lock.log"
+done
+grep -qxF 'owner=owner-no-lock' "$missing_lock_root/no-lock"
+grep -qxF 'partial=true' "$missing_lock_root/.other.owner-no-lock.tmp.test"
+[[ ! -e "$missing_lock_root/.no-lock.lock" && ! -e "$missing_lock_root/.other.lock" ]]
+
+# Exercise the real capability validator with missing and blank active permissions.
+manifest="$ONE/manifests/capabilities.toml"
+cp "$manifest" "$TEMP/capabilities.toml"
+for permission_case in missing blank; do
+    python3 - "$TEMP/capabilities.toml" "$manifest" "$permission_case" <<'PYTEST'
+import pathlib
+import sys
+
+source, dest, case = sys.argv[1:]
+lines = pathlib.Path(source).read_text().splitlines(keepends=True)
+i = next(i for i, line in enumerate(lines) if line.startswith("permissions ="))
+lines[i] = "" if case == "missing" else 'permissions = "  "\n'
+pathlib.Path(dest).write_text("".join(lines))
+PYTEST
+    if "$ONE/tools/check-adoption" --manifest-only >"$TEMP/permissions.log" 2>&1; then
+        echo "adoption accepted active capability with $permission_case permissions" >&2
+        exit 1
+    fi
+    grep -Fq 'active capability malrynth-local-tools requires permissions scope' "$TEMP/permissions.log"
+done
+cp "$TEMP/capabilities.toml" "$manifest"
+
 mkdir -p "$claim_root"
 printf 'partial=true\n' > "$claim_root/.${interrupted_id}.recover-owner.tmp.test"
 claim_in "$ONE" --recover "$interrupted_id" recover-owner >/dev/null
@@ -120,12 +191,14 @@ git -C "$SECURITY_REPO" reset -q -- staged.txt
 rm -f "$SECURITY_REPO/staged.txt"
 
 # Staged rename whose working-tree file has been sanitized must still be caught in the index.
-printf 'clean\n' > "$SECURITY_REPO/old-name.txt"
+printf '%s\n' "$credential" > "$SECURITY_REPO/old-name.txt"
 git -C "$SECURITY_REPO" add old-name.txt
 git -C "$SECURITY_REPO" commit -q -m 'add rename source'
 git -C "$SECURITY_REPO" mv old-name.txt renamed.txt
-printf '%s\n' "$credential" > "$SECURITY_REPO/renamed.txt"
-git -C "$SECURITY_REPO" add renamed.txt
+if ! git -C "$SECURITY_REPO" -c diff.renames=true diff --cached --name-status | grep -q $'^R100\told-name.txt\trenamed.txt$'; then
+    echo 'staged rename fixture did not produce the expected Git rename' >&2
+    exit 1
+fi
 printf 'sanitized\n' > "$SECURITY_REPO/renamed.txt"
 if MALRYNTH_SCAN_ROOT="$SECURITY_REPO" "$ROOT/tools/scan-secrets" --staged >/dev/null 2>&1; then
     echo 'staged security audit missed a credential-shaped value in a staged rename' >&2

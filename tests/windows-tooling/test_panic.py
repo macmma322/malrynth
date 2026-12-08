@@ -53,6 +53,10 @@ class TestPanicOutput(unittest.TestCase):
         self.assertFalse(evaluate_panic_output(m1a_only, expected_stage="M1B").is_valid)
         self.assertTrue(evaluate_panic_output(m1a_only, expected_stage="M1A").is_valid)
 
+    def test_panic_without_m1a_prerequisite_fails(self) -> None:
+        output = VALID_PANIC.replace("MALRYNTH_M1A_MEMORY_OK\n", "", 1)
+        self.assertFalse(evaluate_panic_output(output, expected_stage="M1C").is_valid)
+
     def test_missing_panic_and_timeout_output_fail(self) -> None:
         self.assertFalse(evaluate_panic_output("MALRYNTH_M0_BOOT_FAIL\n").is_valid)
         self.assertFalse(evaluate_panic_output("").is_valid)

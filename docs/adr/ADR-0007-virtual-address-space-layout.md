@@ -76,8 +76,8 @@ Empirical verification on `rustc 1.97.1` confirmed that `x86_64-unknown-none` na
 2. `.text.boot` re-verifies `CR4.LA57 == 0` and `CPUID` `NX`, installs minimal 4-level bootstrap
    page tables (`0..4 GiB` identity + `KERNEL_VIRT_BASE..+2 MiB`), enables `IA32_EFER.NXE` and
    `CR0.WP`, loads `CR3`, and **immediately switches `RSP` onto a Malrynth-owned 64 KiB `.bss.boot`
-   bootstrap stack below 4 GiB** so firmware stacks placed above 4 GiB on `>= 4 GiB` RAM machines
-   never fault.
+   bootstrap stack below 4 GiB**, avoiding dependence on the outgoing firmware stack after
+   the identity-map transition.
 3. `memory_boot::initialize` constrains `AllocatorMetadata` (`select_metadata_range_below`) and all
    pre-`CR3` page-table/stack/heap frame allocations (`allocate_below`) strictly below `4 GiB`
    while `IdentityTableMemory` is active, queries `MAXPHYADDR` via `CPUID.80000008H`, audits cross-
@@ -86,8 +86,12 @@ Empirical verification on `rustc 1.97.1` confirmed that `x86_64-unknown-none` na
 
 ## Consequences
 
-- **Positive:** Strict physical-frame W^X and read-only enforcement across all virtual aliases; safe
-  on `>= 4 GiB` RAM hosts where UEFI places its boot stack above 4 GiB; `MAXPHYADDR`-safe on real
-  silicon (e.g., 39-bit Haswell).
+- **Positive:** The page-table audit enforces physical-frame W^X and read-only permissions across
+  aliases and checks the CPU-reported physical address width.
+- **Qualification boundary:** The fixed 256 MiB physical load address requires an available
+  contiguous firmware allocation; bootstrap paging and allocator metadata also require suitable
+  space below 4 GiB. Installed RAM size alone does not establish either. Existing QEMU evidence,
+  including an emulated Haswell profile, does not establish real firmware compatibility. Accept any
+  eventual approval as bounded to M1, not as a permanent ABI or a hardware support claim.
 - **Neutral:** `BOOT_ABI_VERSION = 3` (`EXPERIMENTAL` pre-M3).
 - **Negative:** Requires future ADR work for 5-level paging (`LA57`) and PIE/KASLR relocation.
