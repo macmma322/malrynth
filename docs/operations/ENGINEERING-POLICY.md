@@ -85,8 +85,10 @@ inventory.
 Run the cheapest sufficient checks first, then the relevant integration checks. The normal
 POSIX gate is `./tools/test`, with three consecutive QEMU boots, panic-path verification, and
 a reproducibility check. The adoption-specific gate (`./tools/check-adoption` and
-`tests/test-engineering-tools.sh`) is POSIX-only and runs inside `./tools/test` (or via Git
-Bash on Windows). Native Windows `python tools/windows/malrynth.py test` validates formatting,
+`tests/test-engineering-tools.sh`) runs inside `./tools/test` on a POSIX host with a working
+`flock` on the claim store. Do not assume stock Git Bash includes it; use Linux or an
+independently qualified POSIX host, and do not mix lock providers on a live claim store.
+Native Windows `python tools/windows/malrynth.py test` is separate and validates formatting,
 lints, Rust unit tests, builds, QEMU boot, and the panic path, while Python tooling tests are
 run separately via `python -m unittest discover -s tests/windows-tooling`.
 Never weaken an assertion or suppress a failure to obtain a green result. Read-only roles use
