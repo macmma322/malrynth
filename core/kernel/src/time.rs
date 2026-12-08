@@ -253,6 +253,26 @@ pub struct MonotonicObservation {
     pub elapsed_nanos: Option<u64>,
 }
 
+/// Bounds a boot-time interrupt poll independently of whether that interrupt arrives.
+#[must_use]
+pub const fn irq_validation_wait_expired(
+    start: MonotonicObservation,
+    now: MonotonicObservation,
+    polls: u32,
+) -> bool {
+    const MAX_WAIT_NANOS: u64 = 500_000_000;
+    const MAX_WAIT_TSC_CYCLES: u64 = 1_500_000_000;
+    const MAX_POLLS: u32 = 2_000_000;
+
+    if polls >= MAX_POLLS {
+        return true;
+    }
+    match (start.elapsed_nanos, now.elapsed_nanos) {
+        (Some(start), Some(now)) => now.saturating_sub(start) >= MAX_WAIT_NANOS,
+        _ => now.delta_ticks.saturating_sub(start.delta_ticks) >= MAX_WAIT_TSC_CYCLES,
+    }
+}
+
 /// Pure, deterministic monotonic clock clamping state machine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MonotonicClockState {
@@ -346,6 +366,31 @@ mod tests {
         let u1 = uncal.observe_tsc(900);
         assert_eq!(u1.delta_ticks, 400);
         assert_eq!(u1.elapsed_nanos, None);
+    }
+
+    #[test]
+    fn irq_validation_budget_bounds_calibrated_and_uncalibrated_waits() {
+        let start = MonotonicObservation {
+            delta_ticks: 100,
+            elapsed_nanos: Some(200),
+        };
+        let within = MonotonicObservation {
+            delta_ticks: 150,
+            elapsed_nanos: Some(500_000_199),
+        };
+        let deadline = MonotonicObservation {
+            elapsed_nanos: Some(500_000_200),
+            ..within
+        };
+        assert!(!irq_validation_wait_expired(start, within, 42));
+        assert!(irq_validation_wait_expired(start, deadline, 42));
+        assert!(irq_validation_wait_expired(start, within, 2_000_000));
+
+        let uncalibrated = MonotonicObservation {
+            delta_ticks: 1_500_000_100,
+            elapsed_nanos: None,
+        };
+        assert!(irq_validation_wait_expired(start, uncalibrated, 42));
     }
 
     #[test]

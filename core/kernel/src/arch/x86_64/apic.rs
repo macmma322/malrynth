@@ -25,7 +25,8 @@ use malrynth_kernel::time::{
     CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
     MIN_PLAUSIBLE_LAPIC_TIMER_HZ, MIN_PLAUSIBLE_TSC_HZ, MonotonicObservation, TimeCalibration,
     compute_periodic_initial_count, decode_cpuid_15h_16h, decode_hypervisor_freq_leaf,
-    median_and_spread_ppm, pit_window_ticks_to_hz, ticks_to_nanos_saturating,
+    irq_validation_wait_expired, median_and_spread_ppm, pit_window_ticks_to_hz,
+    ticks_to_nanos_saturating,
 };
 
 // Legacy 8259A PIC ports.
@@ -86,15 +87,15 @@ const _: () = {
     assert!(size_of::<IrqGprSnapshot>() == 0x88);
 };
 
-// Loads 15 distinct sentinel values into `rax..r15`, executes `sti; hlt; cli` (where Intel's
-// architectural one-instruction `STI` shadow ensures any pending/arriving Local APIC timer IRQ
-// preempts `hlt` with all 15 sentinel GPRs live!), and records post-`iretq` GPRs + `RSP`.
+// Loads 15 sentinel GPRs and opens a finite IRQ window. NOP consumes the one-instruction STI
+// shadow; pending IRQs can be serviced with all sentinels live before CLI. This returns even
+// without an IRQ so the caller can enforce a deadline, then records the GPRs and RSP.
 global_asm!(
     r#"
     .section .text, "ax", @progbits
-    .global malrynth_halt_for_irq_preserving_gprs
+    .global malrynth_poll_irq_preserving_gprs
     .balign 16
-malrynth_halt_for_irq_preserving_gprs:
+malrynth_poll_irq_preserving_gprs:
     push rbp
     push rbx
     push r12
@@ -122,7 +123,8 @@ malrynth_halt_for_irq_preserving_gprs:
     movabs r15, 0xB17E00000000000F
 
     sti
-    hlt
+    nop
+    pause
     cli
 
     push rdi
@@ -157,7 +159,7 @@ malrynth_halt_for_irq_preserving_gprs:
 );
 
 unsafe extern "C" {
-    fn malrynth_halt_for_irq_preserving_gprs(out: *mut IrqGprSnapshot);
+    fn malrynth_poll_irq_preserving_gprs(out: *mut IrqGprSnapshot);
 }
 
 /// Errors encountered during M1D Local APIC and monotonic-timer bring-up.
@@ -766,13 +768,16 @@ pub unsafe fn initialize_and_verify(
         lapic_write(LAPIC_REG_TIMER_INIT_COUNT, init_count);
     }
 
-    let mut wakeups = 0u32;
-    while TIMER_IRQ_TICKS.load(Ordering::Acquire) < REQUIRED_VALIDATION_TICKS && wakeups < 32 {
+    let mut polls = 0;
+    while TIMER_IRQ_TICKS.load(Ordering::Acquire) < REQUIRED_VALIDATION_TICKS {
+        if irq_validation_wait_expired(obs_before, prev_obs, polls) {
+            break;
+        }
         let mut snap = IrqGprSnapshot::default();
-        // SAFETY: `IDT` and guarded stacks are active; `malrynth_halt_for_irq_preserving_gprs`
-        // executes `sti; hlt; cli` and saves all 15 GPRs + `RSP`.
+        // SAFETY: IDT and guarded stacks are active. The assembly opens a finite IRQ window
+        // with all 15 GPR sentinels live, snapshots GPRs and RSP, and returns with IF == 0.
         unsafe {
-            malrynth_halt_for_irq_preserving_gprs(&raw mut snap);
+            malrynth_poll_irq_preserving_gprs(&raw mut snap);
         }
         if !verify_gpr_snapshot(&snap) {
             // SAFETY: stop periodic timer and restore `IF == 0` before returning error.
@@ -797,7 +802,7 @@ pub unsafe fn initialize_and_verify(
             return Err(ApicInitError::LiveTimerValidationFailed);
         }
         prev_obs = cur_obs;
-        wakeups += 1;
+        polls += 1;
     }
 
     // Mask periodic LVT Timer cleanly now that `IF == 0` and verify `ISR[0x30] == 0`.

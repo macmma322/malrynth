@@ -4,7 +4,7 @@
 //! all pure version, GSI-range, destination-APIC, and source-override validation logic lives in
 //! host-tested [`malrynth_kernel::interrupts`].
 
-use crate::arch::x86_64::{disable_interrupts, outb, rdtsc_serialized};
+use crate::arch::x86_64::{disable_interrupts, outb};
 use crate::println;
 use core::arch::asm;
 use malrynth_kernel::acpi::{MAX_MADT_IO_APICS, MadtTopology};
@@ -13,6 +13,7 @@ use malrynth_kernel::interrupts::{
     decode_ioapic_version, encode_ioapic_masked_unused, encode_ioapic_redirection_entry,
     resolve_isa_irq_route, validate_gsi_ranges, validate_ioapic_destination,
 };
+use malrynth_kernel::time::irq_validation_wait_expired;
 
 const IOAPIC_REG_VERSION: u32 = 0x01;
 const PIT_MODE_CMD: u16 = 0x43;
@@ -20,10 +21,6 @@ const PIT_CH0_DATA: u16 = 0x40;
 const PIT_RELOAD_100HZ: u16 = 11_932;
 const ROUTED_IRQ_SOURCE: u8 = 0;
 const MAX_ROUTED_IRQ_TICKS: u64 = 3;
-/// Calibrated monotonic timeout ceiling (`500 ms` against expected `~30 ms` for 3 ticks at 100 Hz).
-const MAX_WAIT_NANOS: u64 = 500_000_000;
-/// Raw TSC-cycle fallback ceiling if calibrated nanoseconds are unavailable (`~0.3–0.8 s`).
-const MAX_WAIT_TSC_CYCLES: u64 = 1_500_000_000;
 
 /// Errors raised while validating or programming MADT-derived I/O APIC routing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,12 +82,12 @@ unsafe fn quiesce_routed_pit_and_entry(base: u64, entry: u32, low_unmasked: u32)
     // via mode-0 command latch (`0x30`), and re-masks the I/O APIC redirection entry.
     unsafe {
         disable_interrupts();
-        outb(PIT_MODE_CMD, 0x30);
         ioapic_write(
             base,
             IOAPIC_REDIR_BASE + entry * 2,
             low_unmasked | IOAPIC_REDIR_MASK,
         );
+        outb(PIT_MODE_CMD, 0x30);
     }
 }
 
@@ -189,12 +186,14 @@ pub unsafe fn initialize_and_verify(
 
     crate::arch::x86_64::apic::reset_ioapic_irq_count();
     let error_baseline = crate::arch::x86_64::apic::error_irq_count();
-    let start_obs = crate::arch::x86_64::apic::monotonic_now();
-    // SAFETY: `RDTSC` was verified during Local APIC initialization.
-    let start_tsc = unsafe { rdtsc_serialized() };
+    let Some(start_obs) = crate::arch::x86_64::apic::monotonic_now() else {
+        // SAFETY: the route is armed; restore IF == 0 and mask the route before returning.
+        unsafe { quiesce_routed_pit_and_entry(base, entry, low_unmasked) };
+        return Err(IoApicError::RoutedInterruptTimeout);
+    };
 
-    // Program PIT channel 0 at ~100 Hz (Mode 2 rate generator) while `IF == 0`, then wait via
-    // atomic `sti; hlt; cli` wakeups so `IF` is never left open during timeout checks.
+    // Program PIT channel 0 at ~100 Hz (Mode 2 rate generator) while IF == 0. Check the
+    // deadline between finite IRQ windows; the route under test must not provide the wakeup.
     // SAFETY: ports `0x43`/`0x40` are the architectural 8254 Channel 0 registers.
     unsafe {
         outb(PIT_MODE_CMD, 0x34);
@@ -202,32 +201,18 @@ pub unsafe fn initialize_and_verify(
         outb(PIT_CH0_DATA, (PIT_RELOAD_100HZ >> 8) as u8);
     }
 
+    let mut polls = 0;
     while crate::arch::x86_64::apic::ioapic_irq_count() < MAX_ROUTED_IRQ_TICKS {
-        let timed_out = if let (Some(s), Some(cur)) =
-            (start_obs, crate::arch::x86_64::apic::monotonic_now())
-            && let (Some(ns0), Some(ns1)) = (s.elapsed_nanos, cur.elapsed_nanos)
-        {
-            ns1.saturating_sub(ns0) > MAX_WAIT_NANOS
-        } else {
-            // SAFETY: `RDTSC` was verified during Local APIC initialization.
-            let now_tsc = unsafe { rdtsc_serialized() };
-            now_tsc.saturating_sub(start_tsc) > MAX_WAIT_TSC_CYCLES
-        };
-        if timed_out {
-            // SAFETY: mask entry and stop PIT Ch0 before returning timeout error.
+        let now = crate::arch::x86_64::apic::monotonic_now();
+        if now.is_none_or(|now| irq_validation_wait_expired(start_obs, now, polls)) {
+            // SAFETY: mask the route and quiesce PIT Ch0 before returning timeout error.
             unsafe { quiesce_routed_pit_and_entry(base, entry, low_unmasked) };
             return Err(IoApicError::RoutedInterruptTimeout);
         }
-        // SAFETY: IDT vector `0x31` and Local APIC are active; `sti; hlt; cli` wakes on the next
-        // interrupt and immediately re-masks `IF` before inspecting counters.
-        unsafe {
-            asm!(
-                "sti",
-                "hlt",
-                "cli",
-                options(nomem, nostack, preserves_flags)
-            );
-        }
+        // SAFETY: IDT vector 0x31 and the LAPIC are active with a guarded stack. NOP consumes
+        // the STI shadow so pending IRQs can run; CLI restores IF == 0 without requiring an IRQ.
+        unsafe { asm!("sti", "nop", "pause", "cli") };
+        polls += 1;
     }
 
     // SAFETY: stop PIT Ch0, mask the routed redirection entry, and verify clean `ISR` + `LVT_ERROR`.
