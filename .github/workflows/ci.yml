@@ -85,7 +85,7 @@ jobs:
       # slower than locally. Timing measured in CI is not representative and is never
       # reported as a performance figure (docs/performance/BENCHMARK-METHODOLOGY.md).
       - name: Verify
-        run: ./tools/test --boots 2
+        run: ./tools/test --boots 3
 
       - name: Upload serial log on failure
         if: failure()

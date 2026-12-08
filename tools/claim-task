@@ -53,6 +53,13 @@ if [[ ! "$owner" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
     exit 2
 fi
 
+# All worktrees must use the same lock protocol. Never fall back to unlocked
+# owner checks or create claim metadata on an unsupported host.
+if ! command -v flock >/dev/null 2>&1; then
+    echo 'claim operations require flock; no claim was changed' >&2
+    exit 1
+fi
+
 mkdir -p "${CLAIM_ROOT}"
 claim="${CLAIM_ROOT}/${task}"
 lock_file="${CLAIM_ROOT}/.${task}.lock"
@@ -63,13 +70,11 @@ read_owner() {
 
 acquire_lock() {
     local mode="$1"
-    if command -v flock >/dev/null 2>&1; then
-        exec 9>"$lock_file"
-        if [[ "$mode" == "nonblock" ]]; then
-            flock -n 9 || return 1
-        else
-            flock -x 9
-        fi
+    exec 9>"$lock_file" || return 1
+    if [[ "$mode" == "nonblock" ]]; then
+        flock -n 9
+    else
+        flock -x 9
     fi
 }
 
