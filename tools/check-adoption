@@ -79,7 +79,8 @@ if (( MANIFEST_ONLY == 0 )); then
         echo '  ok   wrong-owner claim release was rejected'
     fi
     check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --release adoption-smoke "$owner"
-    printf 'interrupted=true\n' > "$sandbox/.recovery-smoke.recover-owner.tmp.interrupted"
+    mkdir -p "$sandbox/.pending/recovery-smoke/recover-owner"
+    printf 'interrupted=true\n' > "$sandbox/.pending/recovery-smoke/recover-owner/tmp.sample"
     check env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" --recover recovery-smoke recover-owner
     for invalid in . .. ../escape foo/bar -; do
         if env MALRYNTH_CLAIM_DIR="$sandbox" "$ROOT/tools/claim-task" "$invalid" invalid-owner 2>/dev/null; then

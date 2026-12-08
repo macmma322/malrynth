@@ -63,6 +63,8 @@ fi
 mkdir -p "${CLAIM_ROOT}"
 claim="${CLAIM_ROOT}/${task}"
 lock_file="${CLAIM_ROOT}/.${task}.lock"
+pending_task="${CLAIM_ROOT}/.pending/${task}"
+pending_owner="${pending_task}/${owner}"
 
 read_owner() {
     sed -n 's/^owner=//p' "$1" | head -n 1
@@ -78,6 +80,10 @@ acquire_lock() {
     fi
 }
 
+prune_pending() {
+    rmdir -- "$pending_owner" "$pending_task" 2>/dev/null || true
+}
+
 case "$operation" in
     claim)
         acquire_lock block
@@ -86,8 +92,9 @@ case "$operation" in
             exit 1
         fi
         umask 077
-        temporary="$(mktemp "${CLAIM_ROOT}/.${task}.${owner}.tmp.XXXXXX")"
-        trap 'rm -f "$temporary"' EXIT
+        mkdir -p -- "$pending_owner"
+        temporary="$(mktemp "${pending_owner}/tmp.XXXXXX")"
+        trap 'rm -f -- "$temporary"; prune_pending' EXIT
         {
             printf 'state=active\n'
             printf 'task=%s\n' "$task"
@@ -100,7 +107,8 @@ case "$operation" in
             echo "task already claimed: ${task}" >&2
             exit 1
         fi
-        rm -f "$temporary"
+        rm -f -- "$temporary"
+        prune_pending
         trap - EXIT
         echo "claimed ${task} as ${owner}"
         ;;
@@ -124,22 +132,20 @@ case "$operation" in
             exit 1
         fi
         if [[ -d "$claim" ]]; then
-            if [[ -f "${claim}/owner" && "$(cat "${claim}/owner")" == "$owner" ]]; then
-                find "$claim" -type f -delete
-                rmdir "$claim"
-                echo "recovered incomplete claim ${task}"
-                exit 0
-            fi
-            echo "incomplete claim owner mismatch: ${task}" >&2
+            echo "legacy claim directory requires manual review: ${task}; no claim was changed" >&2
             exit 1
         fi
         shopt -s nullglob
-        temporary_claims=("${CLAIM_ROOT}/.${task}.${owner}.tmp."*)
+        temporary_claims=()
+        for candidate in "$pending_owner"/tmp.??????; do
+            [[ -f "$candidate" && ! -L "$candidate" ]] && temporary_claims+=("$candidate")
+        done
         if (( ${#temporary_claims[@]} == 0 )); then
-            echo "no interrupted claim found: ${task}" >&2
+            echo "no scoped interrupted claim found: ${task}; legacy records require manual review" >&2
             exit 1
         fi
-        rm -f "${temporary_claims[@]}"
+        rm -f -- "${temporary_claims[@]}"
+        prune_pending
         echo "recovered interrupted claim ${task}"
         ;;
 esac

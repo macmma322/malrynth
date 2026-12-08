@@ -162,3 +162,18 @@ Claim, release, and recovery require a working `flock` on the shared claim store
 Hosts without it may inspect the project, but must not mutate claims through a
 different lock protocol. Use a configured claim host; do not install host tools
 as an implicit part of project adoption.
+
+
+### Recovery format transition
+
+Existing published claim files and per-task lock paths are unchanged. New pending
+records are separated by task and owner under `.pending/<task>/<owner>/`.
+Recovery only removes its own recognized pending files while holding the same
+per-task lock. It does not interpret old flat temporary names or automatically
+remove legacy incomplete claim directories; leave those for manual review.
+
+Quiesce all claim operations and update every mutating worktree that uses the
+store before enabling the new format there. Do not mix old and new claim writers:
+older recovery code does not honor the new namespace. Read-only inspection can
+continue, and existing complete claim files can be released by their owner using
+the updated helper. Do not delete or replace lock files as part of this transition.

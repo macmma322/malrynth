@@ -20,10 +20,6 @@ cleanup() {
     fi
     rm -f \
         "${claim_root}/.${task_id}.lock" \
-        "${claim_root}/.${interrupted_id}.lock" \
-        "${claim_root}/.${interrupted_id}.recover-owner.tmp.test" \
-        "${claim_root}/.${live_id}.lock" \
-        "${claim_root}/.${live_id}.live-owner.tmp.test" \
         2>/dev/null || true
     git -C "$ROOT" worktree remove --force "$ONE" >/dev/null 2>&1 || true
     git -C "$ROOT" worktree remove --force "$TWO" >/dev/null 2>&1 || true
@@ -100,7 +96,8 @@ grep -Fq 'claim operations require flock' "$TEMP/no-lock.log"
 [[ ! -e "$missing_lock_root" ]]
 mkdir "$missing_lock_root"
 printf 'owner=owner-no-lock\n' >"$missing_lock_root/no-lock"
-printf 'partial=true\n' >"$missing_lock_root/.other.owner-no-lock.tmp.test"
+mkdir -p "$missing_lock_root/.pending/other/owner-no-lock"
+printf 'partial=true\n' >"$missing_lock_root/.pending/other/owner-no-lock/tmp.sample"
 for pair in '--release no-lock' '--recover other'; do
     read -r op task <<<"$pair"
     if without_lock "$op" "$task" owner-no-lock >"$TEMP/no-lock.log" 2>&1; then
@@ -110,7 +107,7 @@ for pair in '--release no-lock' '--recover other'; do
     grep -Fq 'claim operations require flock' "$TEMP/no-lock.log"
 done
 grep -qxF 'owner=owner-no-lock' "$missing_lock_root/no-lock"
-grep -qxF 'partial=true' "$missing_lock_root/.other.owner-no-lock.tmp.test"
+grep -qxF 'partial=true' "$missing_lock_root/.pending/other/owner-no-lock/tmp.sample"
 [[ ! -e "$missing_lock_root/.no-lock.lock" && ! -e "$missing_lock_root/.other.lock" ]]
 
 # Exercise the real capability validator with missing and blank active permissions.
@@ -135,25 +132,53 @@ PYTEST
 done
 cp "$TEMP/capabilities.toml" "$manifest"
 
-mkdir -p "$claim_root"
-printf 'partial=true\n' > "$claim_root/.${interrupted_id}.recover-owner.tmp.test"
-claim_in "$ONE" --recover "$interrupted_id" recover-owner >/dev/null
-[[ ! -e "$claim_root/.${interrupted_id}.recover-owner.tmp.test" ]]
+# Use only the scoped format for recovery. A neighbouring owner and the stable
+# per-task lock must remain untouched. Unrecognized metadata is not ours to clean.
+recovery_root="$TEMP/recovery-claims"
+claim_recover_in() { MALRYNTH_CLAIM_DIR="$recovery_root" claim_in "$ONE" "$@"; }
+pending="$recovery_root/.pending/$interrupted_id"
+lock="$recovery_root/.$interrupted_id.lock"
+mkdir -p "$pending/recover.owner" "$pending/other.owner"
+printf 'partial=true\n' > "$pending/recover.owner/tmp.sample"
+printf 'partial=true\n' > "$pending/other.owner/tmp.sample"
+printf 'unrecognized=true\n' > "$pending/recover.owner/notes"
+: > "$lock"
+ln "$lock" "$TEMP/known-lock-inode"
+claim_recover_in --recover "$interrupted_id" recover.owner >/dev/null
+[[ ! -e "$pending/recover.owner/tmp.sample" ]]
+[[ -f "$pending/other.owner/tmp.sample" && -f "$pending/recover.owner/notes" ]]
+[[ "$lock" -ef "$TEMP/known-lock-inode" ]]
+
+# Flat legacy data is never automatically assigned to any task/owner.
+legacy="$recovery_root/.$interrupted_id.recover-owner.tmp.sample"
+printf 'legacy=true\n' > "$legacy"
+if claim_recover_in --recover "$interrupted_id" recover-owner >/dev/null 2>&1; then
+    echo 'recovery accepted legacy flat metadata' >&2
+    exit 1
+fi
+grep -qxF 'legacy=true' "$legacy"
+mkdir "$recovery_root/legacy-directory"
+printf 'recover-owner\n' > "$recovery_root/legacy-directory/owner"
+if claim_recover_in --recover legacy-directory recover-owner >/dev/null 2>&1; then
+    echo 'recovery accepted a legacy claim directory' >&2
+    exit 1
+fi
+grep -qxF 'recover-owner' "$recovery_root/legacy-directory/owner"
 
 # Recovery must not delete a temporary record while a live claim operation holds the lock.
-if command -v flock >/dev/null 2>&1; then
-    (
-        exec 8>"$claim_root/.${live_id}.lock"
-        flock -x 8
-        printf 'live=true\n' > "$claim_root/.${live_id}.live-owner.tmp.test"
-        if claim_in "$ONE" --recover "$live_id" live-owner >/dev/null 2>&1; then
-            echo 'recovery removed a live claim temporary record' >&2
-            exit 1
-        fi
-        [[ -e "$claim_root/.${live_id}.live-owner.tmp.test" ]]
-    )
-    rm -f "$claim_root/.${live_id}.live-owner.tmp.test"
-fi
+(
+    exec 8>"$recovery_root/.${live_id}.lock"
+    flock -x 8
+    mkdir -p "$recovery_root/.pending/$live_id/live-owner"
+    printf 'live=true\n' > "$recovery_root/.pending/$live_id/live-owner/tmp.sample"
+    if claim_recover_in --recover "$live_id" live-owner >/dev/null 2>&1; then
+        echo 'recovery removed a live claim temporary record' >&2
+        exit 1
+    fi
+    [[ -e "$recovery_root/.pending/$live_id/live-owner/tmp.sample" ]]
+)
+claim_recover_in --recover "$live_id" live-owner >/dev/null
+[[ ! -e "$recovery_root/.pending/$live_id/live-owner/tmp.sample" ]]
 
 SECURITY_REPO="${TEMP}/security-repo"
 git init -q "$SECURITY_REPO"
