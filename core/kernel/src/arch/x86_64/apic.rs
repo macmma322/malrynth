@@ -27,7 +27,7 @@ use malrynth_kernel::interrupts::{
 use malrynth_kernel::time::{
     BootIrqPollBudget, CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
     MIN_PLAUSIBLE_LAPIC_TIMER_HZ, MIN_PLAUSIBLE_TSC_HZ, MonotonicObservation, TimeCalibration,
-    compute_periodic_initial_count, decode_cpuid_15h, decode_hypervisor_freq_leaf,
+    compute_periodic_initial_count, decode_cpuid_15h,
     median_and_spread_ppm, pit_window_ticks_to_hz, ticks_to_nanos_saturating,
 };
 
@@ -533,34 +533,17 @@ unsafe fn measure_one_pit_window() -> Option<(u64, u64)> {
 }
 
 unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
-    let mut arch_tsc: Option<(CalibrationSource, u64, Option<u64>)> = None;
-
-    if !cpu.hypervisor_present
+    // Hypervisor CPUID leaves are not a generic timing ABI. In the current VM profile use
+    // the direct PIT comparison, not a guessed rate from a hypervisor leaf number.
+    let arch_tsc = if !cpu.hypervisor_present
         && cpu.max_basic_leaf >= 0x15
         && crate::arch::x86_64::query_cpu_paging_info().vendor_str() == "GenuineIntel"
     {
         let (denom, numer, crystal_hz, _) = cpuid(0x15, 0);
-        if let Some((hz, crystal_lapic)) = decode_cpuid_15h(denom, numer, crystal_hz) {
-            arch_tsc = Some((CalibrationSource::Cpuid15hCrystal, hz, crystal_lapic));
-        }
-    }
-
-    if arch_tsc.is_none() && cpu.hypervisor_present {
-        let (hv_max, ebx, ecx, edx) = cpuid(0x4000_0000, 0);
-        let mut signature = [0; 12];
-        signature[0..4].copy_from_slice(&ebx.to_le_bytes());
-        signature[4..8].copy_from_slice(&ecx.to_le_bytes());
-        signature[8..12].copy_from_slice(&edx.to_le_bytes());
-        // A maximum leaf by itself does not identify a timing ABI.
-        if signature == *b"VMwareVMware" && (0x4000_0010..=0x4000_00FF).contains(&hv_max) {
-            let (tsc_khz, apic_khz, _, _) = cpuid(0x4000_0010, 0);
-            if let Some(cal) = decode_hypervisor_freq_leaf(tsc_khz, apic_khz, 16)
-                && let Some(hz) = cal.tsc_hz
-            {
-                arch_tsc = Some((cal.source, hz, cal.lapic_timer_hz));
-            }
-        }
-    }
+        decode_cpuid_15h(denom, numer, crystal_hz)
+    } else {
+        None
+    };
 
     // Run 3 consecutive ~10 ms 8254 PIT Channel 2 hardware reference windows (~30 ms total).
     // SAFETY: `IF == 0`, Local APIC is initialized with LVT Timer masked.
@@ -585,13 +568,13 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
             (MIN_PLAUSIBLE_LAPIC_TIMER_HZ..=MAX_PLAUSIBLE_LAPIC_TIMER_HZ).contains(&hz)
         });
 
-        if let Some((src, hz, crystal_lapic)) = arch_tsc {
+        if let Some((hz, crystal_lapic)) = arch_tsc {
             return TimeCalibration {
-                source: src,
+                source: CalibrationSource::Cpuid15hCrystal,
                 lapic_source: if pit_apic_hz.is_some() {
                     CalibrationSource::PitChannel2
                 } else if crystal_lapic.is_some() {
-                    src
+                    CalibrationSource::Cpuid15hCrystal
                 } else {
                     CalibrationSource::Uncalibrated
                 },
@@ -621,11 +604,11 @@ unsafe fn calibrate_clocks(cpu: &CpuInterruptTimeInfo) -> TimeCalibration {
         }
     }
 
-    if let Some((src, hz, crystal_lapic)) = arch_tsc {
+    if let Some((hz, crystal_lapic)) = arch_tsc {
         return TimeCalibration {
-            source: src,
+            source: CalibrationSource::Cpuid15hCrystal,
             lapic_source: if crystal_lapic.is_some() {
-                src
+                CalibrationSource::Cpuid15hCrystal
             } else {
                 CalibrationSource::Uncalibrated
             },

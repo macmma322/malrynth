@@ -42,8 +42,6 @@ pub struct TimeCapabilities {
 pub enum CalibrationSource {
     /// `CPUID.15H` nominal core crystal clock + TSC/crystal ratio (`ECX != 0`).
     Cpuid15hCrystal,
-    /// Hypervisor timing leaf `CPUID.40000010H` (`EAX = TSC kHz`, `EBX = APIC bus kHz`).
-    Hypervisor40000010h,
     /// Multi-window hardware reference measurement against 8254 PIT Channel 2 (`1,193,182 Hz`).
     PitChannel2,
     /// No reliable frequency source succeeded; calibrated nanosecond conversion is unavailable.
@@ -56,7 +54,6 @@ impl CalibrationSource {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Cpuid15hCrystal => "cpuid-0x15-crystal",
-            Self::Hypervisor40000010h => "cpuid-0x40000010-hv",
             Self::PitChannel2 => "pit-ch2-1193182hz",
             Self::Uncalibrated => "uncalibrated",
         }
@@ -117,47 +114,6 @@ pub const fn decode_cpuid_15h(denom: u32, numer: u32, crystal_hz: u32) -> Option
             None
         };
     Some((tsc_hz as u64, lapic_hz))
-}
-
-/// Decodes hypervisor timing leaf `CPUID.40000010H` (`eax = tsc_khz`, `ebx = apic_bus_khz`),
-/// computing divided Local APIC timer Hz for `lapic_divider` (e.g. `16`).
-#[must_use]
-pub const fn decode_hypervisor_freq_leaf(
-    tsc_khz: u32,
-    apic_bus_khz: u32,
-    lapic_divider: u32,
-) -> Option<TimeCalibration> {
-    if tsc_khz == 0 || lapic_divider == 0 {
-        return None;
-    }
-    let tsc_hz = (tsc_khz as u64).saturating_mul(1_000);
-    if tsc_hz < MIN_PLAUSIBLE_TSC_HZ || tsc_hz > MAX_PLAUSIBLE_TSC_HZ {
-        return None;
-    }
-    let lapic_timer_hz = if apic_bus_khz > 0 {
-        let raw = (apic_bus_khz as u64).saturating_mul(1_000) / (lapic_divider as u64);
-        if raw >= MIN_PLAUSIBLE_LAPIC_TIMER_HZ && raw <= MAX_PLAUSIBLE_LAPIC_TIMER_HZ {
-            Some(raw)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    Some(TimeCalibration {
-        source: CalibrationSource::Hypervisor40000010h,
-        lapic_source: if lapic_timer_hz.is_some() {
-            CalibrationSource::Hypervisor40000010h
-        } else {
-            CalibrationSource::Uncalibrated
-        },
-        tsc_hz: Some(tsc_hz),
-        lapic_timer_hz,
-        spread_ppm: 0,
-        enumerated_lapic_hz: lapic_timer_hz,
-        pit_tsc_hz: None,
-        pit_lapic_hz: None,
-    })
 }
 
 /// Converts a measured tick count elapsed over `pit_reload` ticks of the `1,193,182 Hz` PIT into
@@ -425,11 +381,6 @@ mod tests {
         assert_eq!(hz, 3_000_000_000);
         assert_eq!(lapic_hz, Some(1_500_000));
 
-        let hv = decode_hypervisor_freq_leaf(3_600_000, 1_000_000, 16).unwrap();
-        assert_eq!(hv.tsc_hz, Some(3_600_000_000));
-        assert_eq!(hv.lapic_timer_hz, Some(62_500_000));
-
-        // 11,932 PIT ticks (~10.00015 ms): 40,000,604 TSC cycles -> ~4.0 GHz
         let pit_hz = pit_window_ticks_to_hz(40_000_604, 11_932).unwrap();
         assert!((3_999_999_000..=4_000_001_000).contains(&pit_hz));
 
