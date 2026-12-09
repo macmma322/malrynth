@@ -3,6 +3,9 @@
 Malrynth is currently a solo project. This document exists so the working rules are written
 down before there is a second person, not after.
 
+Use the [systems-engineering profile](docs/operations/BLUEPRINT-V2-PROFILE.md) for
+Blueprint V2 project knowledge, capability selection and handoffs.
+
 ## Setup
 
 ```bash
