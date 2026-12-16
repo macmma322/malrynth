@@ -10,7 +10,13 @@ _tools_dir = Path(__file__).resolve().parent.parent.parent / "tools" / "windows"
 if str(_tools_dir) not in sys.path:
     sys.path.insert(0, str(_tools_dir))
 
-from malrynth_tooling.usb_gui import format_capacity, get_theme_tokens
+from malrynth_tooling.usb_gui import (
+    OPERATION_STATES,
+    format_capacity,
+    format_log_entry,
+    format_mount_state,
+    get_theme_tokens,
+)
 
 
 class TestUsbGuiUx(unittest.TestCase):
@@ -23,11 +29,35 @@ class TestUsbGuiUx(unittest.TestCase):
     def test_theme_tokens_keep_dark_and_light_surfaces_distinct(self) -> None:
         dark = get_theme_tokens("Dark")
         light = get_theme_tokens("Light")
-        for key in ("background", "surface", "text", "muted", "accent", "focus"):
+        for key in (
+            "background",
+            "surface",
+            "text",
+            "muted",
+            "accent",
+            "focus",
+            "button",
+            "button_hover",
+            "button_disabled",
+            "scroll_thumb",
+        ):
             self.assertIn(key, dark)
             self.assertIn(key, light)
         self.assertNotEqual(dark["background"], light["background"])
         self.assertNotEqual(dark["text"], light["text"])
+
+    def test_mount_state_distinguishes_unknown_from_confirmed_unmounted(self) -> None:
+        self.assertEqual(format_mount_state(None), "Unknown")
+        self.assertEqual(format_mount_state(()), "Unmounted")
+        self.assertEqual(format_mount_state(("E:\\",)), "Mounted: E:\\")
+
+    def test_operation_states_and_log_format_are_stable(self) -> None:
+        self.assertEqual(
+            OPERATION_STATES,
+            ("idle", "validating", "creating", "verifying", "completed", "failed"),
+        )
+        entry = format_log_entry("READY: image can be created", timestamp="12:34:56", severity="info")
+        self.assertEqual(entry, "12:34:56  •  INFO  READY: image can be created")
 
 
 if __name__ == "__main__":
