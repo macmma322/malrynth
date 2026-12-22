@@ -4,6 +4,8 @@
 //! 1. [`FramebufferGeometry`] — validated pixel dimensions, stride, format, and checked offsets.
 //! 2. [`PhysicalFramebuffer`] — physical address + geometry + checked 4 KiB page-span alignment
 //!    (preserving intra-page byte offsets for unaligned GOP base addresses).
+//!    [`PhysicalFramebuffer::admit`] decides, *before* the range enters M1A's ownership map,
+//!    that it covers only holes or firmware-`Reserved` frames.
 //! 3. [`ReservedFramebuffer`] — proof that every backing 4 KiB physical frame is exclusively
 //!    owned as [`OwnershipKind::Framebuffer`] in M1A's canonical map (never allocatable RAM).
 //! 4. [`MappedFramebuffer`] — validated virtual mapping inside M1B's [`MMIO_WINDOW_BASE`]
@@ -19,7 +21,7 @@
 use crate::memory::{
     AddressSpace, CacheMode, CanonicalRegion, DirectMapTable, FrameSource, MMIO_WINDOW_BASE,
     MMIO_WINDOW_LIMIT, MappingPermissions, OwnershipKind, PAGE_SIZE, PageTableMemory, PagingError,
-    PhysicalAddress, PhysicalFrame, VirtualAddress,
+    PhysicalAddress, PhysicalFrame, RawRegion, VirtualAddress,
 };
 use core::fmt::{self, Write};
 use malrynth_abi::{BootInfo, Framebuffer, PixelFormat};
@@ -28,6 +30,9 @@ use malrynth_abi::{BootInfo, Framebuffer, PixelFormat};
 pub const GLYPH_WIDTH: u32 = 8;
 /// Vertical dimensions of each bitmap glyph cell.
 pub const GLYPH_HEIGHT: u32 = 8;
+
+/// Largest pixel buffer accepted (`stride * height * 4`); an 8K 32-bit mode needs about 127 MiB.
+pub const MAX_FRAMEBUFFER_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Reasons an early framebuffer cannot be used or mapped for diagnostics.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,10 +45,14 @@ pub enum FramebufferError {
     InvalidBaseAddress,
     /// Width, height, or stride is invalid (`width == 0`, `height == 0`, or `stride_px < width`).
     InvalidGeometry,
+    /// The pixel buffer would exceed [`MAX_FRAMEBUFFER_BYTES`].
+    TooLarge,
     /// Stride/height/byte size arithmetic overflowed or exceeded `fb.size`.
     SizeMismatch,
     /// Physical or MMIO virtual address range overflowed.
     AddressOverflow,
+    /// The framebuffer physical range covers RAM, firmware, kernel, or APIC MMIO frames.
+    OverlapsOwnedMemory,
     /// The framebuffer physical range was not exclusively reserved as `OwnershipKind::Framebuffer`.
     NotExclusivelyReserved,
     /// The framebuffer physical range overlaps the WB RAM direct map (cache-alias hazard).
@@ -59,6 +68,10 @@ impl fmt::Display for FramebufferError {
             Self::UnsupportedFormat => f.write_str("unsupported pixel format"),
             Self::InvalidBaseAddress => f.write_str("invalid base address"),
             Self::InvalidGeometry => f.write_str("invalid width/height/stride"),
+            Self::TooLarge => f.write_str("pixel buffer exceeds supported size"),
+            Self::OverlapsOwnedMemory => {
+                f.write_str("physical range overlaps RAM, firmware, kernel, or APIC memory")
+            }
             Self::SizeMismatch => f.write_str("reported size smaller than pixel buffer"),
             Self::AddressOverflow => f.write_str("address range overflow"),
             Self::NotExclusivelyReserved => {
@@ -84,6 +97,9 @@ pub struct FramebufferGeometry {
 
 impl FramebufferGeometry {
     /// Validates geometry, stride, format, and total byte size with checked arithmetic.
+    ///
+    /// `size` is the firmware-reported size and only has to be large enough: [`Self::size`] is
+    /// clamped to the bytes the geometry needs.
     pub fn validate(
         size: u64,
         width: u32,
@@ -107,8 +123,11 @@ impl FramebufferGeometry {
         if required_bytes == 0 || size < required_bytes {
             return Err(FramebufferError::SizeMismatch);
         }
+        if required_bytes > MAX_FRAMEBUFFER_BYTES {
+            return Err(FramebufferError::TooLarge);
+        }
         Ok(Self {
-            size,
+            size: required_bytes,
             width,
             height,
             stride_px,
@@ -116,7 +135,7 @@ impl FramebufferGeometry {
         })
     }
 
-    /// Backing buffer size in bytes.
+    /// Pixel buffer size in bytes (`stride * height * 4`), at most the firmware-reported size.
     #[must_use]
     pub const fn size(self) -> u64 {
         self.size
@@ -214,6 +233,11 @@ impl PhysicalFramebuffer {
         if fb.base_phys == 0 || !fb.base_phys.is_multiple_of(4) {
             return Err(FramebufferError::InvalidBaseAddress);
         }
+        // A reported aperture that wraps is malformed even though only `geometry.size` is used.
+        fb.base_phys
+            .checked_add(fb.size)
+            .and_then(|end| PhysicalAddress::new(end).checked_align_up(PAGE_SIZE))
+            .ok_or(FramebufferError::AddressOverflow)?;
         let end_phys = fb
             .base_phys
             .checked_add(geometry.size)
@@ -242,6 +266,39 @@ impl PhysicalFramebuffer {
             return Err(FramebufferError::NotPresent);
         }
         Self::validate_raw(&info.framebuffer)
+    }
+
+    /// Decides whether the GOP framebuffer may be inserted into the ownership map.
+    ///
+    /// `canonical` must be the map built **without** the framebuffer, because
+    /// [`OwnershipKind::Framebuffer`] outranks most other kinds and would hide the overlap.
+    /// `device_mmio` lists the APIC pages the kernel must map, which `canonical` may show only as
+    /// holes or `Reserved`.
+    ///
+    /// Every frame of the needed pixel buffer must be a hole or [`OwnershipKind::Reserved`]. The
+    /// unused rest of a larger reported aperture is not claimed: it keeps its firmware
+    /// classification, and neither holes nor `Reserved` frames are ever allocatable.
+    pub fn admit(
+        info: &BootInfo,
+        canonical: &[CanonicalRegion],
+        device_mmio: &[RawRegion],
+    ) -> Result<Self, FramebufferError> {
+        let phys = Self::validate_boot_info(info)?;
+        let start_frame = phys.page_start_phys / PAGE_SIZE;
+        let end_frame = phys.page_end_phys / PAGE_SIZE;
+        let overlaps_owned = canonical.iter().any(|region| {
+            region.kind != OwnershipKind::Reserved
+                && region.frames.start.number() < end_frame
+                && start_frame < region.frames.end.number()
+        });
+        let overlaps_device = device_mmio.iter().any(|region| {
+            region.start < phys.page_end_phys
+                && phys.page_start_phys < region.start.saturating_add(region.len)
+        });
+        if overlaps_owned || overlaps_device {
+            return Err(FramebufferError::OverlapsOwnedMemory);
+        }
+        Ok(phys)
     }
 
     /// Physical byte base of pixel `(0, 0)` (4-byte aligned; may be non-4 KiB aligned).
@@ -289,7 +346,8 @@ pub struct ReservedFramebuffer {
 
 impl ReservedFramebuffer {
     /// Validates geometry and proves exclusive [`OwnershipKind::Framebuffer`] ownership across
-    /// every 4 KiB frame in `[page_start_phys, page_end_phys)`.
+    /// every 4 KiB frame in `[page_start_phys, page_end_phys)`. This is evidence only if
+    /// [`PhysicalFramebuffer::admit`] accepted the range before it was inserted.
     pub fn validate(
         info: &BootInfo,
         canonical: &[CanonicalRegion],
@@ -1114,7 +1172,7 @@ pub const fn glyph_8x8(ch: u8) -> [u8; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{FrameRange, PageTable};
+    use crate::memory::{FrameRange, PageTable, canonicalize};
     use malrynth_abi::{
         BOOT_ABI_VERSION, BOOT_MAGIC, KERNEL_PHYS_BASE, KERNEL_VIRT_BASE, KernelSegment,
         MAX_KERNEL_SEGMENTS,
@@ -1215,6 +1273,163 @@ mod tests {
             }),
             Err(FramebufferError::AddressOverflow)
         );
+    }
+
+    const ADMIT_FB: Framebuffer = Framebuffer {
+        base_phys: 0x8000_0000,
+        size: 64 * 32 * 4, // Two frames: 0x80000 and 0x80001.
+        width: 64,
+        height: 32,
+        stride_px: 64,
+        format: PixelFormat::Bgrx8888 as u32,
+    };
+
+    fn region(start: u64, end: u64, kind: OwnershipKind) -> CanonicalRegion {
+        CanonicalRegion {
+            frames: FrameRange::new(
+                PhysicalFrame::from_number(start),
+                PhysicalFrame::from_number(end),
+            )
+            .unwrap(),
+            kind,
+        }
+    }
+
+    fn admit(
+        fb: Framebuffer,
+        canonical: &[CanonicalRegion],
+    ) -> Result<PhysicalFramebuffer, FramebufferError> {
+        PhysicalFramebuffer::admit(&sample_boot_info(fb, 1), canonical, &[])
+    }
+
+    #[test]
+    fn admission_refuses_every_owned_kind_and_accepts_holes_and_reserved() {
+        for kind in [
+            OwnershipKind::Usable,
+            OwnershipKind::AcpiReclaimable,
+            OwnershipKind::BootInfo,
+            OwnershipKind::UefiRuntime,
+            OwnershipKind::KernelImage,
+        ] {
+            // Whole range, first frame only, last frame only.
+            for (start, end) in [
+                (0x7_0000, 0x9_0000),
+                (0x8_0000, 0x8_0001),
+                (0x8_0001, 0x8_0002),
+            ] {
+                assert_eq!(
+                    admit(ADMIT_FB, &[region(start, end, kind)]),
+                    Err(FramebufferError::OverlapsOwnedMemory),
+                    "{kind:?} {start:#x}..{end:#x}"
+                );
+            }
+            // Directly adjacent owned memory does not overlap.
+            let neighbours = [
+                region(0x7_0000, 0x8_0000, kind),
+                region(0x8_0002, 0x9_0000, kind),
+            ];
+            assert!(admit(ADMIT_FB, &neighbours).is_ok());
+        }
+        let ram = region(1, 256, OwnershipKind::Usable);
+        assert!(admit(ADMIT_FB, &[ram]).is_ok());
+        let reserved = region(0x7_0000, 0x9_0000, OwnershipKind::Reserved);
+        assert!(admit(ADMIT_FB, &[ram, reserved]).is_ok());
+        // Part hole, part `Reserved`.
+        let half = region(0x8_0001, 0x9_0000, OwnershipKind::Reserved);
+        assert!(admit(ADMIT_FB, &[ram, half]).is_ok());
+    }
+
+    #[test]
+    fn admission_refuses_mandatory_device_pages() {
+        let apic = |start| RawRegion {
+            start,
+            len: PAGE_SIZE,
+            kind: OwnershipKind::Reserved,
+        };
+        let info = sample_boot_info(ADMIT_FB, 1);
+        assert_eq!(
+            PhysicalFramebuffer::admit(&info, &[], &[apic(0xFEE0_0000), apic(0x8000_1000)]),
+            Err(FramebufferError::OverlapsOwnedMemory)
+        );
+        assert!(PhysicalFramebuffer::admit(&info, &[], &[apic(0x8000_2000)]).is_ok());
+    }
+
+    #[test]
+    fn admission_refuses_empty_overflowing_and_oversized_geometry() {
+        assert_eq!(
+            admit(
+                Framebuffer {
+                    base_phys: 0,
+                    size: 4096,
+                    width: 0,
+                    height: 0,
+                    stride_px: 0,
+                    ..ADMIT_FB
+                },
+                &[]
+            ),
+            Err(FramebufferError::InvalidGeometry)
+        );
+        assert_eq!(
+            admit(
+                Framebuffer {
+                    base_phys: 0,
+                    ..ADMIT_FB
+                },
+                &[]
+            ),
+            Err(FramebufferError::InvalidBaseAddress)
+        );
+        // The needed bytes fit, but the reported aperture wraps (exactly, or when page-rounded).
+        for size in [u64::MAX, u64::MAX - ADMIT_FB.base_phys] {
+            assert_eq!(
+                admit(Framebuffer { size, ..ADMIT_FB }, &[]),
+                Err(FramebufferError::AddressOverflow)
+            );
+        }
+        assert_eq!(
+            admit(
+                Framebuffer {
+                    size: 1 << 40,
+                    width: 1 << 16,
+                    height: 1 << 16,
+                    stride_px: 1 << 16,
+                    ..ADMIT_FB
+                },
+                &[]
+            ),
+            Err(FramebufferError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn oversized_reported_aperture_is_clamped_and_leaves_ram_usable() {
+        // A 1 TiB aperture that would swallow the RAM above the pixels, as in MEM-02.
+        let fb = Framebuffer {
+            size: 1 << 40,
+            ..ADMIT_FB
+        };
+        let ram = RawRegion {
+            start: 0x1_0000_0000,
+            len: 256 * PAGE_SIZE,
+            kind: OwnershipKind::Usable,
+        };
+        let mut endpoints = [0; 4];
+        let mut canonical = [region(0, 0, OwnershipKind::Reserved); 4];
+        let count = canonicalize(&[ram], &mut endpoints, &mut canonical).unwrap();
+        let phys = admit(fb, &canonical[..count]).unwrap();
+        assert_eq!(phys.mapped_page_bytes(), 2 * PAGE_SIZE);
+        assert_eq!(phys.geometry().size(), 64 * 32 * 4);
+
+        let claimed = RawRegion {
+            start: phys.page_start_phys(),
+            len: phys.mapped_page_bytes(),
+            kind: OwnershipKind::Framebuffer,
+        };
+        let count = canonicalize(&[ram, claimed], &mut endpoints, &mut canonical).unwrap();
+        let canonical = &canonical[..count];
+        assert!(canonical.contains(&region(0x10_0000, 0x10_0100, OwnershipKind::Usable)));
+        assert!(ReservedFramebuffer::validate(&sample_boot_info(fb, 1), canonical).is_ok());
     }
 
     #[test]
