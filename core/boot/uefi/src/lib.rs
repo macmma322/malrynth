@@ -277,4 +277,32 @@ mod tests {
         assert_eq!(output[2].len, 0x1000);
         assert_eq!(output[2].kind, u32::from(MemoryKind::BootInfo));
     }
+
+    /// Counts code lines that use `cpuid` as an instruction mnemonic rather than calling a wrapper.
+    fn cpuid_mnemonic_lines(source: &str) -> usize {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && !line.contains("cpuid("))
+            .filter(|line| {
+                line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == "cpuid")
+            })
+            .count()
+    }
+
+    #[test]
+    fn cpuid_uses_the_core_intrinsic_not_a_hand_written_template() {
+        // CPU-01: `out(reg)` may be allocated `rbx`, so a template that restores `rbx` can lose
+        // EBX. Windows-ABI host tests never see that allocation, so the source is checked instead.
+        let loader = include_str!("main.rs");
+        let kernel = include_str!("../../../kernel/src/arch/x86_64/mod.rs");
+        assert_eq!(
+            cpuid_mnemonic_lines("\"mov r9, rbx; cpuid; mov ebx, ebx\","),
+            1
+        );
+        assert_eq!(cpuid_mnemonic_lines(loader), 0);
+        // The two NX-check instructions in the `.text.boot` entry stub, which discard EBX.
+        assert_eq!(cpuid_mnemonic_lines(kernel), 2);
+        assert!(loader.contains("__cpuid_count(") && kernel.contains("__cpuid_count("));
+    }
 }

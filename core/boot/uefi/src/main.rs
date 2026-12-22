@@ -473,24 +473,8 @@ fn discover_framebuffer() -> Option<Framebuffer> {
 }
 
 fn cpuid_leaf(leaf: u32) -> (u32, u32, u32, u32) {
-    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-    // SAFETY: `cpuid` is deterministic CPU identification; `rbx` is preserved via `r9`
-    // because LLVM reserves `rbx` across inline assembly on x86-64.
-    unsafe {
-        core::arch::asm!(
-            "mov r9, rbx",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "mov rbx, r9",
-            inout("eax") leaf => eax,
-            ebx_out = out(reg) ebx,
-            inout("ecx") 0u32 => ecx,
-            out("edx") edx,
-            out("r9") _,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    (eax, ebx, ecx, edx)
+    let regs = core::arch::x86_64::__cpuid_count(leaf, 0);
+    (regs.eax, regs.ebx, regs.ecx, regs.edx)
 }
 
 /// Verifies that the CPU supports NX (`IA32_EFER.NXE`) and is currently in 4-level paging
