@@ -258,6 +258,22 @@ def get_rust_toolchain_info() -> dict[str, object]:
     return info
 
 
+def _which_outside_cwd(name: str) -> str | None:
+    """``shutil.which`` over PATH, never returning a candidate from the current directory.
+
+    Python below 3.12 always searches the current directory first on Windows, so each PATH
+    entry is probed explicitly.
+    """
+    cwd = Path.cwd().resolve()
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not entry or Path(entry).resolve() == cwd:
+            continue
+        found = shutil.which(os.path.join(entry, name))
+        if found:
+            return found
+    return None
+
+
 def find_qemu(override_path: str | None = None) -> tuple[Path | None, str]:
     """Find qemu-system-x86_64 binary.
 
@@ -274,7 +290,7 @@ def find_qemu(override_path: str | None = None) -> tuple[Path | None, str]:
         return None, f"environment override path does not exist: {env_override}"
 
     # Search PATH
-    which_qemu = shutil.which("qemu-system-x86_64")
+    which_qemu = _which_outside_cwd("qemu-system-x86_64")
     if which_qemu:
         return Path(which_qemu).resolve(), f"PATH ({which_qemu})"
 

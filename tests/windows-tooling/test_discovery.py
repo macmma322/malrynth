@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 # Add tools/windows to sys.path
@@ -192,6 +194,47 @@ class TestDiscovery(unittest.TestCase):
             # If it is None, it should return a descriptive error string
             if c is None:
                 self.assertIn("OVMF firmware not found", desc)
+
+
+class TestDiscoveryTrustedLocations(unittest.TestCase):
+    def setUp(self) -> None:
+        self.orig_env = os.environ.copy()
+        self.orig_cwd = os.getcwd()
+
+    def tearDown(self) -> None:
+        os.chdir(self.orig_cwd)
+        os.environ.clear()
+        os.environ.update(self.orig_env)
+
+    def _clear_locations(self) -> None:
+        for name in ("MALRYNTH_QEMU", "LOCALAPPDATA", "USERPROFILE"):
+            os.environ.pop(name, None)
+        for name in ("ProgramFiles", "ProgramFiles(x86)"):
+            os.environ[name] = ""
+
+    def test_importing_the_tooling_disables_current_directory_execution(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k.lower() != "nodefaultcurrentdirectoryinexepath"}
+        res = subprocess.run(
+            [sys.executable, "-c",
+             "import os, malrynth_tooling; print(os.environ.get('NoDefaultCurrentDirectoryInExePath'))"],
+            cwd=_tools_dir, env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(res.stdout.strip(), "1")
+
+    def test_planted_binary_in_current_directory_is_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            name = "qemu-system-x86_64" + (".exe" if sys.platform == "win32" else "")
+            planted = Path(temp_dir) / name
+            planted.write_text("planted")
+            planted.chmod(0o755)
+            os.chdir(temp_dir)
+            self._clear_locations()
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+            for path_value in ("", ".", temp_dir):
+                with self.subTest(PATH=path_value):
+                    os.environ["PATH"] = path_value
+                    self.assertIsNone(find_qemu()[0])
+            os.chdir(self.orig_cwd)
 
 
 if __name__ == "__main__":
