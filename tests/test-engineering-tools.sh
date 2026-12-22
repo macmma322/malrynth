@@ -229,6 +229,25 @@ git clone -q --depth=1 "file://$SECURITY_REPO" "$TEMP/shallow-scanner"
 assert_scan_incomplete 'history checkout is shallow' \
     env MALRYNTH_SCAN_ROOT="$TEMP/shallow-scanner" "$scanner" --history
 
+# Credential shapes and encodings. Every token is assembled here so none appears literally.
+body='123456789012345678901234567890123456'
+assert_detects() {
+    local label="$1" repo="$TEMP/shape" rc=0
+    rm -rf "$repo"; git init -q "$repo"
+    cat >"$repo/${2:-fixture}"
+    MALRYNTH_SCAN_ROOT="$repo" "$scanner" --worktree >/dev/null 2>&1 || rc=$?
+    [[ "$rc" == 1 ]] || { echo "scanner missed: $label (exit $rc)" >&2; exit 1; }
+}
+printf '%s\n' "$credential" | iconv -f ascii -t utf-16le | assert_detects 'UTF-16 file'
+printf '\0%s\n' "$credential" | assert_detects 'file containing a NUL byte'
+printf 'sk-%s-%s\n' ant "api03-$body" | assert_detects 'sk-ant key'
+printf 'sk-%s-%s\n' proj "$body" | assert_detects 'sk-proj key'
+printf 'AWS_SECRET_%s=x\n' ACCESS_KEY | assert_detects 'upper-case AWS secret variable'
+printf 'gh%s_%s\n' u "$body" | assert_detects 'ghu token'
+printf 'gh%s_%s\n' r "$body" | assert_detects 'ghr token'
+printf 'AS%s%s\n' IA ABCDEFGHIJKLMNOP | assert_detects 'ASIA temporary key id'
+printf 'placeholder\n' | assert_detects '*.key file name' signing.key
+
 # Hooks: pushed history is scanned, and the scanner test seam cannot redirect them.
 HOOK_REPO="$TEMP/hook-repo"
 git init -q --bare "$TEMP/hook-remote"
