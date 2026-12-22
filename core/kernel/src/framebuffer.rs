@@ -230,7 +230,8 @@ impl PhysicalFramebuffer {
             PixelFormat::try_from(fb.format).map_err(|_| FramebufferError::UnsupportedFormat)?;
         let geometry =
             FramebufferGeometry::validate(fb.size, fb.width, fb.height, fb.stride_px, format)?;
-        if fb.base_phys == 0 || !fb.base_phys.is_multiple_of(4) {
+        // A base inside frame 0 would turn the explicitly reserved null frame into framebuffer.
+        if fb.base_phys < PAGE_SIZE || !fb.base_phys.is_multiple_of(4) {
             return Err(FramebufferError::InvalidBaseAddress);
         }
         // A reported aperture that wraps is malformed even though only `geometry.size` is used.
@@ -278,6 +279,10 @@ impl PhysicalFramebuffer {
     /// Every frame of the needed pixel buffer must be a hole or [`OwnershipKind::Reserved`]. The
     /// unused rest of a larger reported aperture is not claimed: it keeps its firmware
     /// classification, and neither holes nor `Reserved` frames are ever allocatable.
+    ///
+    /// `Reserved` is not proof of "not RAM": the loader folds boot-services memory, ACPI NVS and
+    /// unknown firmware types into it, so a framebuffer laid over those is still admitted until
+    /// the handoff carries firmware provenance (ADR-0008).
     pub fn admit(
         info: &BootInfo,
         canonical: &[CanonicalRegion],
@@ -1374,6 +1379,21 @@ mod tests {
             admit(
                 Framebuffer {
                     base_phys: 0,
+                    ..ADMIT_FB
+                },
+                &[]
+            ),
+            Err(FramebufferError::InvalidBaseAddress)
+        );
+        // A non-zero base inside frame 0 must not claim the reserved null frame.
+        assert_eq!(
+            admit(
+                Framebuffer {
+                    base_phys: 0x10,
+                    size: 4,
+                    width: 1,
+                    height: 1,
+                    stride_px: 1,
                     ..ADMIT_FB
                 },
                 &[]

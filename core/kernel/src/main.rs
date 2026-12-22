@@ -529,7 +529,7 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
         }
     }
     println!(
-        "  vectors: pic8259=0x20..0x2f(masked) timer=0x30 ioapic=0x31 error=0xfe spurious=0xff(no-EOI)"
+        "  vectors: pic8259=0x20..0x2f(masked) timer=0x30 ioapic=0x31 error=0xfe spurious=0xff(EOI-iff-ISR)"
     );
     println!(
         "  clock: source={} tsc_hz={:?} lapic_timer_hz={:?} invariant_tsc={} spread_ppm={}",

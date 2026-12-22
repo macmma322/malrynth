@@ -4,8 +4,7 @@
 //! Strictly confined to `core/kernel/src/arch/x86_64/` per [`docs/security/UNSAFE-RUST-POLICY.md`].
 
 use crate::arch::x86_64::{
-    CpuInterruptTimeInfo, cpuid, disable_interrupts, halt_forever, inb, outb, rdmsr,
-    rdtsc_serialized, wrmsr,
+    CpuInterruptTimeInfo, cpuid, disable_interrupts, inb, outb, rdmsr, rdtsc_serialized, wrmsr,
 };
 use crate::println;
 use core::arch::{asm, global_asm};
@@ -335,6 +334,11 @@ unsafe fn lapic_is_in_service(vector: u8) -> bool {
 }
 
 /// Acknowledges a vector without an assigned source only if the Local APIC really delivered it.
+///
+/// # Safety
+///
+/// Must be called from the external interrupt dispatcher for `vector`, with `RFLAGS.IF == 0`,
+/// after the Local APIC access mode has been initialised (before that the `ISR` read is inert).
 #[inline]
 unsafe fn lapic_eoi_if_in_service(disposition: InterruptDisposition, vector: u8) {
     // SAFETY: caller is the interrupt dispatcher with `IF == 0`, so a set `ISR` bit for `vector`
@@ -384,8 +388,12 @@ fn guard_unexpected_irq_storm(vector: u8) {
         println!(
             "FATAL: M1D interrupt storm: {count} unexpected interrupts in one IRQ window, last vector {vector:#04x}"
         );
-        println!("{}", crate::BOOT_FAIL_MARKER);
-        halt_forever();
+        // The storm can only fire inside a finite IRQ window, where main context is not drawing,
+        // so the one-shot fatal banner is free; without it a machine with no COM1 just freezes.
+        crate::fatal_post_cr3_halt(
+            "M1D INTERRUPT STORM",
+            "UNEXPECTED INTERRUPTS KEEP FIRING - SEE SERIAL",
+        );
     }
 }
 
