@@ -229,4 +229,54 @@ git clone -q --depth=1 "file://$SECURITY_REPO" "$TEMP/shallow-scanner"
 assert_scan_incomplete 'history checkout is shallow' \
     env MALRYNTH_SCAN_ROOT="$TEMP/shallow-scanner" "$scanner" --history
 
+# Hooks: pushed history is scanned.
+HOOK_REPO="$TEMP/hook-repo"
+git init -q --bare "$TEMP/hook-remote"
+git init -q -b main "$HOOK_REPO"
+mkdir -p "$HOOK_REPO/tools/hooks"
+cp "$ROOT/tools/lib.sh" "$ROOT/tools/scan-secrets" "$HOOK_REPO/tools/"
+cp "$ROOT/tools/hooks/pre-commit" "$ROOT/tools/hooks/pre-push" "$HOOK_REPO/tools/hooks/"
+chmod +x "$HOOK_REPO"/tools/scan-secrets "$HOOK_REPO"/tools/hooks/*
+hook_git() { git -C "$HOOK_REPO" -c user.email=test@example.invalid -c user.name='Malrynth test' "$@"; }
+hook_git add tools
+hook_git commit -q -m baseline
+hook_git remote add origin "$TEMP/hook-remote"
+hook_git config core.hooksPath tools/hooks
+hook_git push -q origin main >/dev/null 2>&1 || { echo 'pre-push refused a clean new main' >&2; exit 1; }
+
+assert_push_refused() {
+    local label="$1" output
+    shift
+    if output=$(hook_git push origin "$@" 2>&1); then
+        echo "pre-push accepted $label" >&2; exit 1
+    fi
+    if [[ "$output" != *'potential secret'* || "$output" == *"$credential"* ]]; then
+        printf '%s\n' "$output" >&2
+        echo "pre-push refused $label for an unexpected reason" >&2; exit 1
+    fi
+}
+# Commits below bypass pre-commit on purpose: that is the case pre-push has to catch.
+commit_then_remove() {
+    hook_git checkout -q -b "$1" main
+    printf '%s\n' "$2" >"$HOOK_REPO/$3"
+    hook_git add -f "$3"; hook_git commit -q --no-verify -m add
+    hook_git rm -q "$3"; hook_git commit -q --no-verify -m remove
+}
+commit_then_remove new-branch "$credential" leaked.txt
+assert_push_refused 'a removed secret on a new branch' new-branch
+hook_git checkout -q main
+assert_push_refused 'a removed secret on a branch that is not checked out' new-branch
+commit_then_remove key-name placeholder signing.key
+if hook_git push -q origin key-name >/dev/null 2>&1; then
+    echo 'pre-push accepted a removed credential file name' >&2; exit 1
+fi
+
+hook_git checkout -q -b clean main
+printf 'clean\n' >"$HOOK_REPO/clean.txt"; hook_git add clean.txt; hook_git commit -q -m clean
+hook_git push -q origin clean >/dev/null 2>&1 || { echo 'pre-push refused a clean new branch' >&2; exit 1; }
+# Existing remote ref: only the commits above the remote tip are new.
+printf '%s\n' "$credential" >"$HOOK_REPO/later.txt"; hook_git add later.txt; hook_git commit -q --no-verify -m add
+hook_git rm -q later.txt; hook_git commit -q --no-verify -m remove
+assert_push_refused 'a removed secret on an existing branch' clean
+
 echo 'engineering tool regressions passed'
