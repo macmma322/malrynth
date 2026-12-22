@@ -278,6 +278,43 @@ mod tests {
         assert_eq!(output[2].kind, u32::from(MemoryKind::BootInfo));
     }
 
+    #[test]
+    fn preflight_normalisation_rejects_one_overflowing_non_usable_descriptor() {
+        let good = RawMemoryRegion {
+            start_phys: 0x10_0000,
+            page_count: 16,
+            kind: MemoryKind::Usable,
+        };
+        for (start_phys, page_count, expected) in [
+            (0, u64::MAX, MemoryMapError::ByteLengthOverflow),
+            (
+                u64::MAX - PAGE_SIZE + 1,
+                1,
+                MemoryMapError::RegionEndOverflow,
+            ),
+        ] {
+            let map = [
+                good,
+                RawMemoryRegion {
+                    start_phys,
+                    page_count,
+                    kind: MemoryKind::Reserved,
+                },
+                good,
+            ];
+            let mut output = [EMPTY; 32];
+            // The count check alone accepts this map; only normalisation sees the overflow.
+            assert_eq!(
+                memory_map_fits(map.len(), output.len(), MEMORY_MAP_HEADROOM),
+                Ok(())
+            );
+            assert_eq!(
+                normalise_memory_regions(map, &mut output, 0x1000_0000, 0x1001_0000),
+                Err(expected)
+            );
+        }
+    }
+
     /// Counts code lines that use `cpuid` as an instruction mnemonic rather than calling a wrapper.
     fn cpuid_mnemonic_lines(source: &str) -> usize {
         source
