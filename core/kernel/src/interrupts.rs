@@ -402,7 +402,10 @@ pub const fn decode_ioapic_version(raw_version: u32) -> Result<(u8, u32), IoApic
 }
 
 /// Checks the 82093AA-compatible I/O APIC identity against MADT without reprogramming it.
-pub const fn validate_ioapic_identity(raw_id: u32, madt_id: u8) -> Result<(), IoApicValidationError> {
+pub const fn validate_ioapic_identity(
+    raw_id: u32,
+    madt_id: u8,
+) -> Result<(), IoApicValidationError> {
     if raw_id == u32::MAX || ((raw_id >> 24) & 0xF) != madt_id as u32 {
         return Err(IoApicValidationError::ControllerIdentityMismatch);
     }

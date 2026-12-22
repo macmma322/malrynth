@@ -97,7 +97,11 @@ impl TimeCalibration {
 
 /// Decodes Intel CPUID.15H clock data. CPUID.16H base MHz is display-only, not a TSC reference.
 #[must_use]
-pub const fn decode_cpuid_15h(denom: u32, numer: u32, crystal_hz: u32) -> Option<(u64, Option<u64>)> {
+pub const fn decode_cpuid_15h(
+    denom: u32,
+    numer: u32,
+    crystal_hz: u32,
+) -> Option<(u64, Option<u64>)> {
     if denom == 0 || numer == 0 || crystal_hz == 0 {
         return None;
     }

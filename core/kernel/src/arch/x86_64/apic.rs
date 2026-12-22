@@ -17,18 +17,17 @@ use malrynth_kernel::interrupts::{
     InterruptDisposition, LAPIC_ERROR_VECTOR, LAPIC_REG_EOI, LAPIC_REG_ESR, LAPIC_REG_ID,
     LAPIC_REG_IRR_BASE, LAPIC_REG_ISR_BASE, LAPIC_REG_LVT_CMCI, LAPIC_REG_LVT_ERROR,
     LAPIC_REG_LVT_LINT0, LAPIC_REG_LVT_LINT1, LAPIC_REG_LVT_PMC, LAPIC_REG_LVT_THERMAL,
-    LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR,
-    LAPIC_REG_TIMER_CURRENT_COUNT, LAPIC_REG_TIMER_DIVIDE, LAPIC_REG_TIMER_INIT_COUNT,
-    LAPIC_REG_TPR, LAPIC_REG_VERSION, LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR,
-    LEGACY_PIC_VECTOR_BASE, LVT_MASKED, TIMER_DIVIDE_BY_16, decode_lapic_version, encode_lvt_timer,
-    encode_svr, lapic_isr_offset_and_mask, validate_apic_base_msr, validate_bsp_identity,
-    xapic_offset_to_x2apic_msr,
+    LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR, LAPIC_REG_TIMER_CURRENT_COUNT, LAPIC_REG_TIMER_DIVIDE,
+    LAPIC_REG_TIMER_INIT_COUNT, LAPIC_REG_TPR, LAPIC_REG_VERSION, LAPIC_SPURIOUS_VECTOR,
+    LAPIC_TIMER_VECTOR, LEGACY_PIC_VECTOR_BASE, LVT_MASKED, TIMER_DIVIDE_BY_16,
+    decode_lapic_version, encode_lvt_timer, encode_svr, lapic_isr_offset_and_mask,
+    validate_apic_base_msr, validate_bsp_identity, xapic_offset_to_x2apic_msr,
 };
 use malrynth_kernel::time::{
     BootIrqPollBudget, CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
     MIN_PLAUSIBLE_LAPIC_TIMER_HZ, MIN_PLAUSIBLE_TSC_HZ, MonotonicObservation, TimeCalibration,
-    compute_periodic_initial_count, decode_cpuid_15h,
-    median_and_spread_ppm, pit_window_ticks_to_hz, ticks_to_nanos_saturating,
+    compute_periodic_initial_count, decode_cpuid_15h, median_and_spread_ppm,
+    pit_window_ticks_to_hz, ticks_to_nanos_saturating,
 };
 
 // Legacy 8259A PIC ports.
