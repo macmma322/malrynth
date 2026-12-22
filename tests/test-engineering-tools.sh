@@ -229,10 +229,11 @@ git clone -q --depth=1 "file://$SECURITY_REPO" "$TEMP/shallow-scanner"
 assert_scan_incomplete 'history checkout is shallow' \
     env MALRYNTH_SCAN_ROOT="$TEMP/shallow-scanner" "$scanner" --history
 
-# Hooks: pushed history is scanned.
+# Hooks: pushed history is scanned, and the scanner test seam cannot redirect them.
 HOOK_REPO="$TEMP/hook-repo"
 git init -q --bare "$TEMP/hook-remote"
 git init -q -b main "$HOOK_REPO"
+mkdir -p "$TEMP/empty-scan-root"; git init -q "$TEMP/empty-scan-root"
 mkdir -p "$HOOK_REPO/tools/hooks"
 cp "$ROOT/tools/lib.sh" "$ROOT/tools/scan-secrets" "$HOOK_REPO/tools/"
 cp "$ROOT/tools/hooks/pre-commit" "$ROOT/tools/hooks/pre-push" "$HOOK_REPO/tools/hooks/"
@@ -266,6 +267,7 @@ commit_then_remove new-branch "$credential" leaked.txt
 assert_push_refused 'a removed secret on a new branch' new-branch
 hook_git checkout -q main
 assert_push_refused 'a removed secret on a branch that is not checked out' new-branch
+MALRYNTH_SCAN_ROOT="$TEMP/empty-scan-root" assert_push_refused 'with MALRYNTH_SCAN_ROOT set' new-branch
 commit_then_remove key-name placeholder signing.key
 if hook_git push -q origin key-name >/dev/null 2>&1; then
     echo 'pre-push accepted a removed credential file name' >&2; exit 1
@@ -278,6 +280,11 @@ hook_git push -q origin clean >/dev/null 2>&1 || { echo 'pre-push refused a clea
 printf '%s\n' "$credential" >"$HOOK_REPO/later.txt"; hook_git add later.txt; hook_git commit -q --no-verify -m add
 hook_git rm -q later.txt; hook_git commit -q --no-verify -m remove
 assert_push_refused 'a removed secret on an existing branch' clean
+
+printf '%s\n' "$credential" >"$HOOK_REPO/staged.txt"; hook_git add staged.txt
+if (cd "$HOOK_REPO" && MALRYNTH_SCAN_ROOT="$TEMP/empty-scan-root" tools/hooks/pre-commit >/dev/null 2>&1); then
+    echo 'pre-commit followed MALRYNTH_SCAN_ROOT away from its repository' >&2; exit 1
+fi
 
 # Boot gates must fail when the runner never wrote a log, whatever an earlier run left behind.
 GATE="$TEMP/gate"
