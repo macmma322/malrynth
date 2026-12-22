@@ -48,6 +48,18 @@ def validate_kernel_elf(path: Path) -> dict[str, object]:
     if e_entry == 0:
         raise BinaryValidationError("Kernel ELF entry point is 0x0")
 
+    # Program headers: a writable and executable PT_LOAD segment breaks W^X.
+    e_phoff, = struct.unpack_from("<Q", data, 0x20)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 0x36)
+    if e_phnum and (e_phentsize != 56 or e_phoff + e_phnum * 56 > len(data)):
+        raise BinaryValidationError(
+            f"Invalid ELF program header table (offset {e_phoff}, {e_phnum} x {e_phentsize} bytes)"
+        )
+    for index in range(e_phnum):
+        p_type, p_flags = struct.unpack_from("<II", data, e_phoff + index * 56)
+        if p_type == 1 and p_flags & 0x3 == 0x3:  # PT_LOAD with PF_W and PF_X
+            raise BinaryValidationError(f"PT_LOAD segment {index} is both writable and executable")
+
     return {
         "format": "ELF64",
         "type": "ET_EXEC",
@@ -88,15 +100,20 @@ def validate_loader_pe(path: Path) -> dict[str, object]:
         raise BinaryValidationError(f"Expected IMAGE_FILE_MACHINE_AMD64 (0x8664), found {hex(machine)}")
 
     opt_offset = coff_offset + 20
-    if opt_header_size >= 70:
-        magic, = struct.unpack_from("<H", data, opt_offset)
-        # 0x20B is PE32+ (64-bit)
-        if magic != 0x20B:
-            raise BinaryValidationError(f"Expected PE32+ magic (0x20B), found {hex(magic)}")
-        subsystem, = struct.unpack_from("<H", data, opt_offset + 68)
-        # Subsystem 10 is IMAGE_SUBSYSTEM_EFI_APPLICATION
-        if subsystem != 10:
-            raise BinaryValidationError(f"Expected EFI Application subsystem (10), found {subsystem}")
+    # A PE32+ optional header is 112 bytes before its data directories.
+    if opt_header_size < 112 or opt_offset + opt_header_size > len(data):
+        raise BinaryValidationError(f"Missing or truncated PE32+ optional header ({opt_header_size} bytes)")
+    magic, = struct.unpack_from("<H", data, opt_offset)
+    # 0x20B is PE32+ (64-bit)
+    if magic != 0x20B:
+        raise BinaryValidationError(f"Expected PE32+ magic (0x20B), found {hex(magic)}")
+    subsystem, = struct.unpack_from("<H", data, opt_offset + 68)
+    # Subsystem 10 is IMAGE_SUBSYSTEM_EFI_APPLICATION
+    if subsystem != 10:
+        raise BinaryValidationError(f"Expected EFI Application subsystem (10), found {subsystem}")
+    directories, = struct.unpack_from("<I", data, opt_offset + 108)
+    if 112 + directories * 8 > opt_header_size:
+        raise BinaryValidationError(f"PE32+ optional header truncated: {directories} data directories do not fit")
 
     return {
         "format": "PE32+",

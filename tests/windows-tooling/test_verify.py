@@ -81,5 +81,63 @@ class TestVerify(unittest.TestCase):
             p.unlink(missing_ok=True)
 
 
+def _elf(flags: int) -> bytes:
+    """Minimal ET_EXEC x86-64 ELF with one PT_LOAD segment."""
+    data = bytearray(64 + 56)
+    data[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<HH", data, 0x10, 2, 0x3E)
+    struct.pack_into("<Q", data, 0x18, 0x1000000)
+    struct.pack_into("<Q", data, 0x20, 64)
+    struct.pack_into("<HH", data, 0x36, 56, 1)
+    struct.pack_into("<II", data, 64, 1, flags)
+    return bytes(data)
+
+
+def _pe(opt_size: int, length: int = 512, directories: int = 16) -> bytes:
+    data = bytearray(length)
+    data[:2] = b"MZ"
+    struct.pack_into("<I", data, 0x3C, 128)
+    data[128:132] = b"PE\x00\x00"
+    struct.pack_into("<HH", data, 132, 0x8664, 1)
+    struct.pack_into("<H", data, 148, opt_size)
+    if length >= 264:
+        struct.pack_into("<H", data, 152, 0x20B)
+        struct.pack_into("<H", data, 220, 10)
+        struct.pack_into("<I", data, 260, directories)
+    return bytes(data)
+
+
+class TestVerifyStructure(unittest.TestCase):
+    def _check(self, validator, data: bytes):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "image"
+            path.write_bytes(data)
+            return validator(path)
+
+    def test_accept_complete_fixtures(self) -> None:
+        self._check(validate_loader_pe, _pe(240))
+        self._check(validate_kernel_elf, _elf(0x5))  # R-X
+        self._check(validate_kernel_elf, _elf(0x6))  # RW-
+
+    def test_reject_truncated_pe_optional_header(self) -> None:
+        for label, data in (
+            ("size 0", _pe(0)),
+            ("too small for PE32+", _pe(70)),
+            ("runs past the file", _pe(240, length=300)),
+            ("directories do not fit", _pe(112)),
+        ):
+            with self.subTest(label), self.assertRaises(BinaryValidationError):
+                self._check(validate_loader_pe, data)
+
+    def test_reject_writable_and_executable_segment(self) -> None:
+        with self.assertRaises(BinaryValidationError) as ctx:
+            self._check(validate_kernel_elf, _elf(0x7))
+        self.assertIn("writable and executable", str(ctx.exception))
+
+    def test_reject_program_headers_past_end_of_file(self) -> None:
+        with self.assertRaises(BinaryValidationError):
+            self._check(validate_kernel_elf, _elf(0x5)[:100])
+
+
 if __name__ == "__main__":
     unittest.main()
