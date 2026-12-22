@@ -264,6 +264,28 @@ impl InterruptDisposition {
             Self::LocalApicTimer | Self::IoApicRouted | Self::LocalApicError
         )
     }
+
+    /// Returns whether this external interrupt counts toward [`UNEXPECTED_IRQ_STORM_LIMIT`].
+    #[must_use]
+    pub const fn counts_toward_storm(self) -> bool {
+        !matches!(
+            self,
+            Self::CpuException(_) | Self::LocalApicTimer | Self::IoApicRouted
+        )
+    }
+}
+
+/// Unexpected interrupts tolerated in one finite boot IRQ window before the kernel halts.
+///
+/// The Local APIC holds at most one requested and one in-service interrupt per vector, so sources
+/// that do not keep firing can deliver at most `2 * 224` external interrupts in a window.
+pub const UNEXPECTED_IRQ_STORM_LIMIT: u32 = 1024;
+
+/// Whether `count` unexpected interrupts in one IRQ window mean a source keeps firing and main
+/// context, which owns the boot deadline, may never run again.
+#[must_use]
+pub const fn is_unexpected_irq_storm(count: u32) -> bool {
+    count >= UNEXPECTED_IRQ_STORM_LIMIT
 }
 
 /// Computes the xAPIC `ISR` 32-bit register byte offset (`0x100..=0x170`) and bitmask for `vector`.
@@ -594,6 +616,24 @@ mod tests {
             InterruptDisposition::classify(0x80),
             InterruptDisposition::UnassignedExternal(0x80)
         );
+    }
+
+    #[test]
+    fn storm_guard_counts_only_unexpected_vectors_and_trips_at_the_limit() {
+        for vector in 0..=u8::MAX {
+            let expected_source =
+                vector < 32 || vector == LAPIC_TIMER_VECTOR || vector == IOAPIC_ROUTED_VECTOR;
+            assert_eq!(
+                InterruptDisposition::classify(vector).counts_toward_storm(),
+                !expected_source,
+                "vector {vector:#04x}"
+            );
+        }
+        // One requested plus one in-service interrupt on every external vector is not a storm.
+        assert!(!is_unexpected_irq_storm(2 * 224));
+        assert!(!is_unexpected_irq_storm(UNEXPECTED_IRQ_STORM_LIMIT - 1));
+        assert!(is_unexpected_irq_storm(UNEXPECTED_IRQ_STORM_LIMIT));
+        assert!(is_unexpected_irq_storm(u32::MAX));
     }
 
     #[test]

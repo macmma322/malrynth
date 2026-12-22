@@ -4,7 +4,8 @@
 //! Strictly confined to `core/kernel/src/arch/x86_64/` per [`docs/security/UNSAFE-RUST-POLICY.md`].
 
 use crate::arch::x86_64::{
-    CpuInterruptTimeInfo, cpuid, disable_interrupts, inb, outb, rdmsr, rdtsc_serialized, wrmsr,
+    CpuInterruptTimeInfo, cpuid, disable_interrupts, halt_forever, inb, outb, rdmsr,
+    rdtsc_serialized, wrmsr,
 };
 use crate::println;
 use core::arch::{asm, global_asm};
@@ -20,8 +21,9 @@ use malrynth_kernel::interrupts::{
     LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR, LAPIC_REG_TIMER_CURRENT_COUNT, LAPIC_REG_TIMER_DIVIDE,
     LAPIC_REG_TIMER_INIT_COUNT, LAPIC_REG_TPR, LAPIC_REG_VERSION, LAPIC_SPURIOUS_VECTOR,
     LAPIC_TIMER_VECTOR, LEGACY_PIC_VECTOR_BASE, LVT_MASKED, TIMER_DIVIDE_BY_16,
-    decode_lapic_version, encode_lvt_timer, encode_svr, lapic_isr_offset_and_mask,
-    validate_apic_base_msr, validate_bsp_identity, xapic_offset_to_x2apic_msr,
+    decode_lapic_version, encode_lvt_timer, encode_svr, is_unexpected_irq_storm,
+    lapic_isr_offset_and_mask, validate_apic_base_msr, validate_bsp_identity,
+    xapic_offset_to_x2apic_msr,
 };
 use malrynth_kernel::time::{
     BootIrqPollBudget, CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
@@ -75,6 +77,8 @@ static LAST_LAPIC_ESR: AtomicU32 = AtomicU32::new(0);
 static LEGACY_PIC_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNASSIGNED_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static LOGGED_UNEXPECTED_IRQS: AtomicU32 = AtomicU32::new(0);
+/// Unexpected interrupts since main context last opened an IRQ window.
+static WINDOW_UNEXPECTED_IRQS: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -358,11 +362,30 @@ pub fn monotonic_now() -> Option<MonotonicObservation> {
     })
 }
 
+/// Halts with a diagnostic when unexpected interrupts keep firing within one IRQ window, because
+/// main context then cannot reach its deadline check.
+fn guard_unexpected_irq_storm(vector: u8) {
+    let count = WINDOW_UNEXPECTED_IRQS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if is_unexpected_irq_storm(count) {
+        println!(
+            "FATAL: M1D interrupt storm: {count} unexpected interrupts in one IRQ window, last vector {vector:#04x}"
+        );
+        println!("{}", crate::BOOT_FAIL_MARKER);
+        halt_forever();
+    }
+}
+
 /// Central dispatcher for external interrupt vectors (`32..=255`) invoked from `.Lmalrynth_exc_common`
 /// with `RFLAGS.IF == 0` and all 15 GPRs saved on the guarded kernel stack.
 pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
     let vector = u8::try_from(frame.vector).unwrap_or(LAPIC_SPURIOUS_VECTOR);
-    match InterruptDisposition::classify(vector) {
+    let disposition = InterruptDisposition::classify(vector);
+    if disposition.counts_toward_storm() {
+        guard_unexpected_irq_storm(vector);
+    }
+    match disposition {
         InterruptDisposition::LocalApicTimer => {
             TIMER_IRQ_TICKS.fetch_add(1, Ordering::AcqRel);
             let _ = monotonic_now();
@@ -451,6 +474,7 @@ pub(crate) unsafe fn vector_outstanding(vector: u8) -> bool {
 
 /// Opens a finite IRQ window when the IDT and guarded stack are active and IF is clear.
 pub(crate) unsafe fn poll_boot_irqs() {
+    WINDOW_UNEXPECTED_IRQS.store(0, Ordering::Relaxed);
     // SAFETY: caller ensures interrupt dispatch is initialized; CLI restores IF == 0.
     unsafe { asm!("sti", "nop", ".rept 8", "pause", ".endr", "cli") };
 }
@@ -656,7 +680,8 @@ fn verify_gpr_snapshot(snap: &IrqGprSnapshot) -> bool {
 ///
 /// Must be called once on the bootstrap CPU *after* M1C has installed the 256-entry IDT and
 /// guarded stacks, with `RFLAGS.IF == 0`, and with `xapic_mmio_virt` mapped `MmioUncached` (`4 KiB`)
-/// whenever `IA32_APIC_BASE` operates in `XApicMmio` mode.
+/// whenever `IA32_APIC_BASE` operates in `XApicMmio` mode. Every I/O APIC redirection entry must
+/// already be masked (`ioapic::mask_all_entries`), because this function opens IRQ windows.
 pub unsafe fn initialize_and_verify(
     max_phys_bits: u8,
     xapic_mmio_virt: Option<u64>,
@@ -845,6 +870,7 @@ pub unsafe fn initialize_and_verify(
         }
         let ticks_before = TIMER_IRQ_TICKS.load(Ordering::Acquire);
         let mut snap = IrqGprSnapshot::default();
+        WINDOW_UNEXPECTED_IRQS.store(0, Ordering::Relaxed);
         // SAFETY: IDT and guarded stacks are active. The assembly opens a finite IRQ window
         // with all 15 GPR sentinels live, snapshots GPRs and RSP, and returns with IF == 0.
         unsafe {

@@ -463,8 +463,22 @@ unsafe extern "sysv64" fn post_vmem_main(ctx_ptr: u64) -> ! {
     println!("  self-test: #BP (int3 -> iretq) 15-GPR + RIP + RSP preservation verified");
     println!("MALRYNTH_M1C_EXCEPTIONS_OK");
 
-    // SAFETY: M1C has installed the 256-entry IDT and guarded stacks, `RFLAGS.IF == 0`, and
-    // `ctx.xapic_mmio_virt` maps the 4 KiB `IA32_APIC_BASE` frame `MmioUncached` disjoint from RAM.
+    // Mask firmware's I/O APIC entries before Local APIC validation opens the first IRQ window.
+    // SAFETY: memory_boot mapped every MADT-discovered I/O APIC page as distinct uncached MMIO in
+    // the active page tables, this is the only CPU, `RFLAGS.IF == 0`, and no route exists yet.
+    if let Err(error) =
+        unsafe { arch::x86_64::ioapic::mask_all_entries(&ctx.boot_madt, ctx.io_apic_mmio_virt) }
+    {
+        println!("FATAL: M1D I/O APIC masking failed: {error}");
+        fatal_post_cr3_halt(
+            "M1D I/O APIC MASKING FAILED",
+            "INVALID MADT GSI/IOAPIC TOPOLOGY - SEE SERIAL",
+        );
+    }
+
+    // SAFETY: M1C has installed the 256-entry IDT and guarded stacks, `RFLAGS.IF == 0`, every
+    // I/O APIC entry is masked, and `ctx.xapic_mmio_virt` maps the 4 KiB `IA32_APIC_BASE` frame
+    // `MmioUncached` disjoint from RAM.
     let m1d_time = match unsafe {
         arch::x86_64::apic::initialize_and_verify(
             ctx.max_phys_bits,
