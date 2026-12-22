@@ -279,4 +279,50 @@ printf '%s\n' "$credential" >"$HOOK_REPO/later.txt"; hook_git add later.txt; hoo
 hook_git rm -q later.txt; hook_git commit -q --no-verify -m remove
 assert_push_refused 'a removed secret on an existing branch' clean
 
+# Boot gates must fail when the runner never wrote a log, whatever an earlier run left behind.
+GATE="$TEMP/gate"
+mkdir -p "$GATE/tools" "$GATE/build" "$GATE/bin" "$GATE/esp/malrynth" "$GATE/esp/EFI/BOOT" \
+    "$GATE/target/x86_64-unknown-none/release"
+cp "$ROOT/tools/lib.sh" "$ROOT/tools/check-panic-path" "$ROOT/tools/check-fault-path" "$GATE/tools/"
+stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$GATE/$1"; chmod +x "$GATE/$1"; }
+stub bin/cargo 'exit 0'
+stub bin/python3 'exit 0'
+stub tools/build 'exit 0'
+stub tools/symbolize 'echo frame+0x1'
+stub tools/run-qemu 'exit 1'
+: >"$GATE/target/x86_64-unknown-none/release/malrynth-kernel"
+: >"$GATE/esp/EFI/BOOT/BOOTX64.EFI"
+stale_log() {
+    printf '%s\n' 'KERNEL PANIC' '  at a.rs:1:1' 'panic-test: this panic is intentional' \
+        'backtrace:' '  #0 0x0000000000000001' '  #1 0x0000000000000002' \
+        MALRYNTH_M1A_MEMORY_OK MALRYNTH_M1B_VMEM_OK MALRYNTH_M1C_EXCEPTIONS_OK \
+        MALRYNTH_M1D_LOCAL_TIMER_OK MALRYNTH_M1D_IOAPIC_OK MALRYNTH_M1E_MADT_OK \
+        MALRYNTH_M0_BOOT_FAIL >"$GATE/build/serial.log"
+}
+for gate in check-panic-path check-fault-path; do
+    stale_log
+    if output=$(CARGO_TARGET_DIR="$GATE/target" PATH="$GATE/bin:$PATH" "$GATE/tools/$gate" 2>&1); then
+        echo "$gate passed although the runner wrote no log" >&2; exit 1
+    fi
+    if [[ "$output" != *'did not produce a serial log'* ]]; then
+        printf '%s\n' "$output" >&2
+        echo "$gate failed for an unexpected reason" >&2; exit 1
+    fi
+done
+
+# A double-fault handler runs strictly below the IST1 stack top.
+if python3 -c 'import re' >/dev/null 2>&1; then
+    stub tools/run-qemu 'while (( $# )); do [[ "$1" == --serial-log ]] && log="$2"; shift; done
+printf "handler_rsp: %s\nerror_code: 0x0\n" "$STUB_RSP" >"$log"; exit 1'
+    ist_output() {
+        CARGO_TARGET_DIR="$GATE/target" STUB_RSP="$1" "$GATE/tools/check-fault-path" 2>&1 || true
+    }
+    # cargo stays stubbed; python3 must be the real one here.
+    rm "$GATE/bin/python3"
+    [[ "$(PATH="$GATE/bin:$PATH" ist_output 0xffffe0000001c000)" == *'did not execute on IST1'* ]] \
+        || { echo 'check-fault-path accepted handler_rsp at the stack top' >&2; exit 1; }
+    [[ "$(PATH="$GATE/bin:$PATH" ist_output 0xffffe0000001bff8)" == *'IST1 handler_rsp and error_code=0 verified'* ]] \
+        || { echo 'check-fault-path rejected handler_rsp below the stack top' >&2; exit 1; }
+fi
+
 echo 'engineering tool regressions passed'

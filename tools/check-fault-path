@@ -27,8 +27,13 @@ for case_name in "${CASES[@]}"; do
         "${ESP_DIR}/malrynth/kernel.elf"
 
     info "booting fault-test case ${case_name}"
-    "${MALRYNTH_ROOT}/tools/run-qemu" --stage M1D_LOCAL --timeout 60 --quiet >/dev/null 2>&1 || true
     log="${BUILD_DIR}/serial.log"
+    # A log left by an earlier run or case must never stand in for this boot.
+    rm -f "${log}"
+    runner_rc=0
+    "${MALRYNTH_ROOT}/tools/run-qemu" --stage M1D_LOCAL --timeout 60 --quiet \
+        --serial-log "${log}" >/dev/null 2>&1 || runner_rc=$?
+    [[ -s "${log}" ]] || die "${case_name}: emulator runner did not produce a serial log (exit ${runner_rc})"
     clean="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${log}")"
     expected_vector=14
     expected_pf_line=""
@@ -110,7 +115,7 @@ if not m or not err_m:
 rsp = int(m.group(1), 16)
 err = int(err_m.group(1), 16)
 # Dedicated guarded IST1 double-fault stack: 0xffffe00000018000 .. 0xffffe0000001c000
-sys.exit(0 if (0xFFFF_E000_0001_8000 <= rsp <= 0xFFFF_E000_0001_C000 and err == 0) else 1)
+sys.exit(0 if (0xFFFF_E000_0001_8000 <= rsp < 0xFFFF_E000_0001_C000 and err == 0) else 1)
 PY
         then
             ok "${case_name}: IST1 handler_rsp and error_code=0 verified"
