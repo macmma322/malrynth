@@ -369,8 +369,8 @@ pub struct GsiRange {
 pub enum IoApicValidationError {
     /// `IOAPICVER` returned floating MMIO (`0`/`0xFFFFFFFF`) or an invalid redirection count.
     InvalidVersionOrCapacity,
-    /// The supported four-bit I/O APIC ID field does not match the MADT declaration.
-    ControllerIdentityMismatch,
+    /// `IOAPICID` returned all-ones, so no controller answers at the mapped address.
+    FloatingIdRegister,
     /// Inclusive GSI ranges wrapped `u32`, were inverted, or overlapped across controllers.
     OverlappingGsiRanges,
     /// Destination APIC ID is not present as an enabled processor in `MadtTopology`.
@@ -401,15 +401,35 @@ pub const fn decode_ioapic_version(raw_version: u32) -> Result<(u8, u32), IoApic
     Ok((version, max_entry))
 }
 
-/// Checks the 82093AA-compatible I/O APIC identity against MADT without reprogramming it.
+/// Non-fatal disagreement between an I/O APIC's ID register and its MADT entry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct IoApicIdMismatch {
+    /// ID byte (`IOAPICID[31:24]`) read from hardware.
+    pub register_id: u8,
+    /// ID declared by the MADT.
+    pub madt_id: u8,
+}
+
+/// Compares the I/O APIC ID register with MADT, rejecting only a floating-bus (all-ones) read.
+///
+/// A mismatch is returned for diagnostics, not refused: 82093AA parts implement four ID bits, later
+/// parts eight, and firmware may leave the register unprogrammed. The controller is identified by
+/// its MADT address, validated version and GSI range.
 pub const fn validate_ioapic_identity(
     raw_id: u32,
     madt_id: u8,
-) -> Result<(), IoApicValidationError> {
-    if raw_id == u32::MAX || ((raw_id >> 24) & 0xF) != madt_id as u32 {
-        return Err(IoApicValidationError::ControllerIdentityMismatch);
+) -> Result<Option<IoApicIdMismatch>, IoApicValidationError> {
+    if raw_id == u32::MAX {
+        return Err(IoApicValidationError::FloatingIdRegister);
     }
-    Ok(())
+    let register_id = (raw_id >> 24) as u8;
+    if register_id == madt_id {
+        return Ok(None);
+    }
+    Ok(Some(IoApicIdMismatch {
+        register_id,
+        madt_id,
+    }))
 }
 
 /// Verifies programmed routing fields, ignoring dynamic delivery status and edge-mode Remote IRR.
@@ -666,6 +686,71 @@ mod tests {
     }
 
     #[test]
+    fn ioapic_identity_accepts_full_byte_ids_and_reports_mismatch() {
+        for id in [15u8, 16, 25, 0xF0] {
+            assert_eq!(validate_ioapic_identity(u32::from(id) << 24, id), Ok(None));
+        }
+        // Firmware may leave the ID register unprogrammed.
+        assert_eq!(
+            validate_ioapic_identity(0, 25),
+            Ok(Some(IoApicIdMismatch {
+                register_id: 0,
+                madt_id: 25,
+            }))
+        );
+        // A floating bus is refused even when the MADT ID byte is also 0xFF.
+        for id in [0u8, 25, 0xFF] {
+            assert_eq!(
+                validate_ioapic_identity(u32::MAX, id),
+                Err(IoApicValidationError::FloatingIdRegister)
+            );
+        }
+    }
+
+    #[test]
+    fn two_ioapics_with_ids_25_and_26_are_accepted_and_routable() {
+        use crate::acpi::parse_madt_bytes;
+        extern crate std;
+        use std::vec::Vec;
+
+        let mut madt = Vec::from([0u8; 44]);
+        madt[0..4].copy_from_slice(b"APIC");
+        madt[36..40].copy_from_slice(&0xFEE0_0000u32.to_le_bytes());
+        madt.extend_from_slice(&[0, 8, 0, 0, 1, 0, 0, 0]);
+        for (id, base, gsi) in [(25u8, 0xFEC0_0000u32, 0u32), (26, 0xFEC0_1000, 24)] {
+            madt.extend_from_slice(&[1, 12, id, 0]);
+            madt.extend_from_slice(&base.to_le_bytes());
+            madt.extend_from_slice(&gsi.to_le_bytes());
+        }
+        madt.extend_from_slice(&[2, 10, 0, 0, 2, 0, 0, 0, 0, 0]);
+        let len = madt.len() as u32;
+        madt[4..8].copy_from_slice(&len.to_le_bytes());
+        let sum: u8 = madt.iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        madt[9] = 0u8.wrapping_sub(sum);
+        let topo = parse_madt_bytes(&madt, 40).unwrap();
+
+        let (_, max_entry) = decode_ioapic_version(0x0017_0021).unwrap();
+        let ranges: Vec<GsiRange> = topo
+            .io_apics()
+            .iter()
+            .map(|io| {
+                let raw_id = u32::from(io.io_apic_id) << 24;
+                assert_eq!(validate_ioapic_identity(raw_id, io.io_apic_id), Ok(None));
+                GsiRange {
+                    start: io.gsi_base,
+                    end: io.gsi_base + max_entry,
+                }
+            })
+            .collect();
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(validate_gsi_ranges(&ranges), Ok(()));
+        assert_eq!(
+            resolve_isa_irq_route(&topo, &ranges, 0, true),
+            Ok((0, 2, Polarity::ActiveHigh, TriggerMode::Edge))
+        );
+    }
+
+    #[test]
     fn ioapic_version_gsi_override_and_destination_validation_reject_hazards() {
         use crate::acpi::parse_madt_bytes;
         extern crate std;
@@ -685,10 +770,13 @@ mod tests {
             Err(IoApicValidationError::InvalidVersionOrCapacity)
         );
         assert_eq!(decode_ioapic_version(0x0017_0020), Ok((0x20, 23)));
-        assert_eq!(validate_ioapic_identity(0x0300_8000, 3), Ok(()));
+        assert_eq!(validate_ioapic_identity(0x0300_8000, 3), Ok(None));
         assert_eq!(
             validate_ioapic_identity(0x0300_8000, 4),
-            Err(IoApicValidationError::ControllerIdentityMismatch)
+            Ok(Some(IoApicIdMismatch {
+                register_id: 3,
+                madt_id: 4,
+            }))
         );
         let route = (u32::from(IOAPIC_ROUTED_VECTOR), 0x0300_0000);
         assert!(ioapic_route_matches(route, (route.0 | (1 << 12), route.1)));

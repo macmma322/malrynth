@@ -122,7 +122,12 @@ pub unsafe fn initialize_and_verify(
         let (_ver, max_entry) = decode_ioapic_version(raw_version)?;
         // SAFETY: this is a validated I/O APIC mapping and ID is an indirect register.
         let raw_id = unsafe { ioapic_read(base, IOAPIC_REG_ID) };
-        validate_ioapic_identity(raw_id, io_apic.io_apic_id)?;
+        if let Some(mismatch) = validate_ioapic_identity(raw_id, io_apic.io_apic_id)? {
+            println!(
+                "M1D warn: I/O APIC {index} ID register {:#04x} differs from MADT ID {:#04x}",
+                mismatch.register_id, mismatch.madt_id
+            );
+        }
         let end = io_apic
             .gsi_base
             .checked_add(max_entry)
