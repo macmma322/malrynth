@@ -294,19 +294,15 @@ def find_qemu(override_path: str | None = None) -> tuple[Path | None, str]:
     if which_qemu:
         return Path(which_qemu).resolve(), f"PATH ({which_qemu})"
 
-    # Standard Windows install locations
-    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
-    program_files_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
-    local_app_data = os.environ.get("LOCALAPPDATA", "")
-    user_profile = os.environ.get("USERPROFILE", "")
-
-    candidates = [
-        Path(program_files) / "qemu" / "qemu-system-x86_64.exe",
-        Path(program_files_x86) / "qemu" / "qemu-system-x86_64.exe",
-        Path(r"C:\tools\qemu\qemu-system-x86_64.exe"),
-        Path(local_app_data) / "Programs" / "qemu" / "qemu-system-x86_64.exe",
-        Path(user_profile) / "scoop" / "apps" / "qemu" / "current" / "qemu-system-x86_64.exe",
+    # Standard Windows install locations. No drive-root directory: any local account can
+    # create files there. An unset base variable is skipped, not turned into a relative path.
+    bases = [
+        (os.environ.get("ProgramFiles", r"C:\Program Files"), ("qemu",)),
+        (os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"), ("qemu",)),
+        (os.environ.get("LOCALAPPDATA", ""), ("Programs", "qemu")),
+        (os.environ.get("USERPROFILE", ""), ("scoop", "apps", "qemu", "current")),
     ]
+    candidates = [Path(base, *parts, "qemu-system-x86_64.exe") for base, parts in bases if base]
 
     for cand in candidates:
         if cand.is_file():
@@ -395,12 +391,9 @@ def find_ovmf(
         search_dirs.append(qemu_bin.parent)
 
     # Standard package locations
-    search_dirs.extend([
-        Path(r"C:\tools\edk2"),
-        Path(r"C:\tools\ovmf"),
-        Path(r"C:\ProgramData\chocolatey\lib\edk2-ovmf"),
-        Path(user_profile) / "scoop" / "apps" / "edk2" / "current",
-    ])
+    search_dirs.append(Path(r"C:\ProgramData\chocolatey\lib\edk2-ovmf"))
+    if user_profile:
+        search_dirs.append(Path(user_profile) / "scoop" / "apps" / "edk2" / "current")
     if sys.platform != "win32":
         search_dirs.extend([
             Path("/usr/share/OVMF"),

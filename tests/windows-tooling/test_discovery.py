@@ -236,6 +236,25 @@ class TestDiscoveryTrustedLocations(unittest.TestCase):
                     self.assertIsNone(find_qemu()[0])
             os.chdir(self.orig_cwd)
 
+    def test_no_drive_root_or_relative_fallbacks(self) -> None:
+        probed: list[Path] = []
+
+        def record(path: Path) -> bool:
+            probed.append(path)
+            return False
+
+        self._clear_locations()
+        os.environ["PATH"] = ""
+        for name in ("MALRYNTH_OVMF", "MALRYNTH_OVMF_CODE", "MALRYNTH_OVMF_VARS"):
+            os.environ.pop(name, None)
+        with mock.patch.object(Path, "is_file", record), mock.patch.object(Path, "is_dir", record):
+            find_qemu()
+            find_ovmf()
+        texts = [str(p).replace("\\", "/").lower() for p in probed]
+        self.assertFalse([t for t in texts if t.startswith("c:/tools")], texts)
+        if sys.platform == "win32":
+            self.assertFalse([p for p in probed if not p.is_absolute()], texts)
+
 
 if __name__ == "__main__":
     unittest.main()
