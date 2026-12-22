@@ -37,21 +37,28 @@ Secure Boot and image signing are M5.
 aligned) and reads only integer header fields (`magic`, `abi_version == 3`, `struct_size`) before
 constructing `&BootInfo`. Wire enum codes (`MemoryKind`, `PixelFormat`) are transmitted as `u32`
 integers and checked via `TryFrom<u32>`, and the kernel refuses to run if placement addresses or
-`PT_LOAD` W^X segment descriptors fail validation. A mismatch here would otherwise produce a
+`PT_LOAD` W^X segment descriptors fail validation. The GOP framebuffer description is admitted
+only if its pixel buffer (`stride * height * 4`, at most 256 MiB) covers nothing but holes or
+`Reserved` frames and no APIC page; otherwise it is dropped and boot continues on serial. A mismatch here would otherwise produce a
 kernel interpreting arbitrary memory as structured data — a silent failure, which is the worst kind.
 
 **B4 — firmware ACPI/MADT & APIC MSR → kernel (M1D/M1E continuation).** Firmware tables remain
 untrusted for structural integrity even though compromised firmware (`THREAT-MODEL.md` T14) stays
 outside the TCB. *Validated now:* every `RSDP`/`RSDT`/`XSDT`/`MADT` byte is checked to reside inside
-`OwnershipKind::AcpiReclaimable` or `OwnershipKind::Reserved` (never allocatable RAM), bounded to
+`OwnershipKind::AcpiReclaimable` or `OwnershipKind::Reserved` (never memory the kernel allocates), bounded to
 `<= 4 KiB` per SDT, checksum-verified, and rejected on zero-length TLV entries, broadcast APIC IDs
 (`0xFF` / `u32::MAX`), contradictory overrides, or out-of-range `ISO` records. Before inserting
-`Reserved` MMIO overrides or mapping `MmioUncached` pages, `validate_mmio_aperture_non_ram` proves
-that neither `IA32_APIC_BASE` nor any MADT I/O APIC aperture overlaps RAM, `BootInfo`,
-`KernelImage`, `UefiRuntime`, or `Framebuffer`; `IA32_APIC_BASE` reserved bits are rejected;
+`Reserved` MMIO overrides or mapping `MmioUncached` pages, `validate_mmio_aperture_non_ram` refuses
+an `IA32_APIC_BASE` or MADT I/O APIC aperture that overlaps memory the handoff types as usable
+RAM, `BootInfo`, `KernelImage`, or `UefiRuntime` (the framebuffer is admitted afterwards and is
+itself refused if it overlaps an APIC page); `IA32_APIC_BASE` reserved bits are rejected;
 `IOAPICVER` bounds redirection entries to `1..=119` (rejecting floating `0xFFFF_FFFF` MMIO); and
 I/O APIC destinations are verified against usable MADT processors in unicast range `0..=254`.
-*Not validated:* cryptographic authenticity of firmware ACPI tables.
+An I/O APIC is identified by its MADT address, validated version and GSI range; an ID register
+that differs from the MADT ID is reported, not refused. *Not validated:* cryptographic
+authenticity of firmware ACPI tables; and whether a `Reserved` range is really non-RAM, because
+the loader folds boot-services memory, ACPI NVS and unknown firmware types into `Reserved`
+(ADR-0008, proposed, would carry that provenance).
 
 ## Planned boundaries (not implemented)
 

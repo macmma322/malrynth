@@ -10,7 +10,8 @@ The current boot path is:
 
 ```text
 UEFI GetMemoryMap
-  -> malboot checked bounded normalization (maximum 256 complete descriptors)
+  -> malboot checked bounded normalization (maximum 512 complete descriptors,
+     malrynth_abi::MAX_FIRMWARE_MEMORY_REGIONS)
   -> malrynth_abi::BootInfo + MemoryRegion[]
   -> kernel pointer/count/arithmetic validation
   -> page-aware canonical ownership sweep
@@ -60,8 +61,9 @@ costs are:
 | 1 GiB | 64 KiB | 16 frames |
 | 4 GiB | 256 KiB | 64 frames |
 
-Canonicalization sorts at most 520 endpoints and performs a bounded interval/descriptor
-sweep (`O(n log n + n^2)` with `n <= 260`). Bitmap initialization is linear in usable
+Canonicalization sorts at most 1056 endpoints and performs a bounded interval/descriptor
+sweep (`O(n log n + n^2)` with `n <= 528`: 512 firmware descriptors plus 16 kernel-added
+reservations, `MAX_RAW_REGIONS`). Bitmap initialization is linear in usable
 frames. Allocation is a deterministic lowest-free linear word scan followed by a bounded
 usable-range lookup; free performs the same bounded range lookup and then an `O(1)` bit update.
 

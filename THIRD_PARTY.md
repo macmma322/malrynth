@@ -53,24 +53,31 @@ path to be added later without touching the kernel
 
 ## Transitive dependencies
 
-All are pulled in by `uefi`, all are loader-only, and all carry permissive licenses
-compatible with every licensing option still open to Malrynth
-(`docs/legal/LICENSING-STATUS.md`).
+All are pulled in by `uefi` and all are loader-only. All but one carry permissive licenses.
+**`ucs2` is MPL-2.0**, a file-level copyleft license, and it is linked into `malboot`, which
+is privileged while it runs. `THIRD_PARTY_POLICY.md` rule 8 requires an ADR for copyleft in
+privileged code. **That ADR has not been written; this is an open licensing item**, not an
+accepted exception (`docs/legal/LICENSING-STATUS.md`).
 
-| Crate | Purpose |
-|---|---|
-| `uefi-raw` | Raw UEFI type and protocol definitions |
-| `uefi-macros` | `#[entry]` and related proc macros |
-| `uguid` | GUID type and parsing |
-| `ucs2` | UCS-2 conversion, required by UEFI string APIs |
-| `bitflags` | Typed flag sets |
-| `bit_field` | Bit-range accessors |
-| `ptr_meta` / `ptr_meta_derive` | Pointer metadata for DSTs |
-| `log` | Logging facade used by the `uefi` logger |
-| `cfg-if` | Conditional compilation helper |
-| `proc-macro2`, `quote`, `syn`, `unicode-ident` | Build-time only (proc-macro machinery); **not linked into any Malrynth binary** |
+Versions and licenses are those of the committed `Cargo.lock` and of each crate's own
+manifest at that version.
 
-Exact resolved versions are pinned in the committed `Cargo.lock`.
+| Crate | Version | License | Purpose |
+|---|---|---|---|
+| `uefi-raw` | 0.15.1 | MIT OR Apache-2.0 | Raw UEFI type and protocol definitions |
+| `uefi-macros` | 0.19.0 | MIT OR Apache-2.0 | `#[entry]` and related proc macros |
+| `uguid` | 2.2.1 | MIT OR Apache-2.0 | GUID type and parsing |
+| `ucs2` | 0.3.3 | **MPL-2.0** | UCS-2 conversion, required by UEFI string APIs |
+| `bitflags` | 2.13.1 | MIT OR Apache-2.0 | Typed flag sets |
+| `bit_field` | 0.10.3 | Apache-2.0 OR MIT | Bit-range accessors |
+| `ptr_meta` / `ptr_meta_derive` | 0.3.2 | MIT | Pointer metadata for DSTs |
+| `log` | 0.4.33 | MIT OR Apache-2.0 | Logging facade used by the `uefi` logger |
+| `cfg-if` | 1.0.4 | MIT OR Apache-2.0 | Conditional compilation helper |
+| `proc-macro2`, `quote`, `syn` | 1.0.107, 1.0.47, 2.0.119 and 3.0.3 | MIT OR Apache-2.0 | Build-time only (proc-macro machinery); **not linked into any Malrynth binary** |
+| `unicode-ident` | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | Build-time only; **not linked into any Malrynth binary** |
+
+Exact resolved versions are pinned in the committed `Cargo.lock`. This table must be updated
+in the same change as any `Cargo.lock` change.
 
 ## Anticipated reuse (H0.5) — NOT YET IMPORTED
 
