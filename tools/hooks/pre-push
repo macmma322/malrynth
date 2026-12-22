@@ -10,7 +10,9 @@ ROOT="$(git rev-parse --show-toplevel)"
 # Test seam of the scanner: a hook must always scan the repository it runs in.
 unset MALRYNTH_SCAN_ROOT
 remote_name="${1:-}"
-ranges=()
+# Parallel arrays, so a remote given as a URL or path with spaces stays one argument.
+range_tips=()
+range_excludes=()
 
 while read -r local_ref local_sha remote_ref remote_sha; do
     [[ "${local_sha}" =~ ^0+$ ]] && {
@@ -30,15 +32,16 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     # What this ref adds to the remote. Without a locally known remote tip (new ref, or a
     # tip never fetched), exclude only what is already tracked from this remote.
     if [[ ! "${remote_sha}" =~ ^0+$ ]] && git cat-file -e "${remote_sha}" 2>/dev/null; then
-        ranges+=("${local_sha} ^${remote_sha}")
+        range_excludes+=("${remote_sha}")
     else
-        ranges+=("${local_sha} --not --remotes=${remote_name}")
+        range_excludes+=("--remotes=${remote_name}")
     fi
+    range_tips+=("${local_sha}")
 done
 
-for range in "${ranges[@]}"; do
-    # shellcheck disable=SC2086 # intentional split into revision arguments
-    "${ROOT}/tools/scan-secrets" --range ${range} </dev/null || exit 1
+for index in "${!range_tips[@]}"; do
+    "${ROOT}/tools/scan-secrets" --range "${range_tips[index]}" --not "${range_excludes[index]}" \
+        </dev/null || exit 1
 done
 
 "${ROOT}/tools/scan-secrets" || exit 1

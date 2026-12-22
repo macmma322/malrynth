@@ -50,6 +50,21 @@ class TestFaultEvaluator(unittest.TestCase):
         )
         self.assertTrue(ok_df, errs_df)
 
+    def test_rejects_handler_stack_pointer_at_the_ist1_top(self) -> None:
+        df = next(spec for spec in FAULT_CASES if spec.name == "double-fault")
+        ok_top, errs_top = evaluate_fault_case_output(
+            df,
+            BASE_PREREQS
+            + "fault-test: injecting case 'double-fault'\n"
+            + "EXCEPTION FAULT\n"
+            + "  vector: 8 (#DF - Double Fault)\n"
+            + "  error_code: 0x0000000000000000\n"
+            + "  rsp: 0xffffe00000003ff8  ss: 0x0010  handler_rsp: 0xffffe0000001c000\n"
+            + "MALRYNTH_M0_BOOT_FAIL\n",
+        )
+        self.assertFalse(ok_top)
+        self.assertTrue(any("IST1" in e for e in errs_top))
+
     def test_rejects_nested_fault_wrong_ist_or_missing_m1e_marker(self) -> None:
         df = next(spec for spec in FAULT_CASES if spec.name == "double-fault")
         ok_bad, errs_bad = evaluate_fault_case_output(

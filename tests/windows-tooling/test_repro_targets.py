@@ -13,7 +13,7 @@ _tools_dir = Path(__file__).resolve().parent.parent.parent / "tools" / "windows"
 if str(_tools_dir) not in sys.path:
     sys.path.insert(0, str(_tools_dir))
 
-from malrynth_tooling import repro
+from malrynth_tooling import build, repro
 from malrynth_tooling.config import MalrynthConfig
 
 
@@ -41,6 +41,27 @@ class TestReproducibilityTargets(unittest.TestCase):
                 self.assertEqual(repro.check_reproducible(root), 0)
         self.assertEqual(len(targets), 2)
         self.assertNotEqual(targets[0], targets[1])
+
+    def test_overridden_target_dir_takes_the_build_dir_with_it(self) -> None:
+        envs: list[dict[str, str]] = []
+
+        def fake_run(_cmd: list[str], cwd: str, env: dict[str, str]) -> mock.Mock:
+            envs.append(env)
+            return mock.Mock(returncode=1 if len(envs) == 2 else 0)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir).resolve() / "repo"
+            (root / "core").mkdir(parents=True)
+            (root / "tools").mkdir()
+            (root / "Cargo.toml").write_text("[workspace]\n")
+            own = root / "target"
+            with mock.patch.dict(os.environ, {"CARGO_BUILD_BUILD_DIR": str(root / "shared")}), \
+                    mock.patch.object(build.subprocess, "run", fake_run):
+                build.build_image(root, cargo_target_dir=own)
+        self.assertEqual(len(envs), 2)
+        for env in envs:
+            self.assertEqual(env["CARGO_BUILD_BUILD_DIR"], str(own))
+            self.assertEqual(env["CARGO_TARGET_DIR"], str(own))
 
 
 if __name__ == "__main__":

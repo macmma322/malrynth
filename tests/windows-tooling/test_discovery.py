@@ -236,6 +236,16 @@ class TestDiscoveryTrustedLocations(unittest.TestCase):
                     self.assertIsNone(find_qemu()[0])
             os.chdir(self.orig_cwd)
 
+    def test_binary_in_another_path_directory_is_found(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            name = "qemu-system-x86_64" + (".exe" if sys.platform == "win32" else "")
+            legitimate = Path(temp_dir).resolve() / name
+            legitimate.write_text("legitimate")
+            legitimate.chmod(0o755)
+            self._clear_locations()
+            os.environ["PATH"] = temp_dir
+            self.assertEqual(find_qemu()[0], legitimate)
+
     def test_no_drive_root_or_relative_fallbacks(self) -> None:
         probed: list[Path] = []
 

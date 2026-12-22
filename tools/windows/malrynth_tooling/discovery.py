@@ -262,13 +262,15 @@ def _which_outside_cwd(name: str) -> str | None:
     """``shutil.which`` over PATH, never returning a candidate from the current directory.
 
     Python below 3.12 always searches the current directory first on Windows, so each PATH
-    entry is probed explicitly.
+    entry is probed explicitly. It also adds no ``PATHEXT`` to a name that has a directory
+    part, so the ``.exe`` suffix is spelled out.
     """
     cwd = Path.cwd().resolve()
+    file_name = name + ".exe" if sys.platform == "win32" else name
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         if not entry or Path(entry).resolve() == cwd:
             continue
-        found = shutil.which(os.path.join(entry, name))
+        found = shutil.which(os.path.join(entry, file_name))
         if found:
             return found
     return None

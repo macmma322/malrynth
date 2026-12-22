@@ -130,7 +130,7 @@ def evaluate_fault_case_output(spec: FaultCaseSpec, raw_output: str) -> tuple[bo
         else:
             rsp = int(m_rsp.group(1), 16)
             err = int(m_err.group(1), 16)
-            if not (0xFFFF_E000_0001_8000 <= rsp <= 0xFFFF_E000_0001_C000 and err == 0):
+            if not (0xFFFF_E000_0001_8000 <= rsp < 0xFFFF_E000_0001_C000 and err == 0):
                 failures.append(
                     f"double-fault did not execute on IST1 with error_code=0 (rsp={rsp:#x}, err={err:#x})"
                 )

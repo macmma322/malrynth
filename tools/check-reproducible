@@ -36,7 +36,9 @@ info "building at alternate path"
 ALT_TARGET="${ALT}/target"
 [[ "${ALT_TARGET}" != "${CARGO_TARGET_DIR}" ]] \
     || die "alternate and primary builds share a target directory: ${ALT_TARGET}"
-(cd "${ALT}" && CARGO_TARGET_DIR="${ALT_TARGET}" ./tools/build >/dev/null)
+# The same holds for cargo's separate build directory, which holds the intermediates.
+(cd "${ALT}" && CARGO_TARGET_DIR="${ALT_TARGET}" CARGO_BUILD_BUILD_DIR="${ALT_TARGET}" \
+    ./tools/build >/dev/null)
 
 status=0
 for rel in "malrynth/kernel.elf" "EFI/BOOT/BOOTX64.EFI"; do

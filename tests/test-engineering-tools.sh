@@ -265,9 +265,10 @@ hook_git config core.hooksPath tools/hooks
 hook_git push -q origin main >/dev/null 2>&1 || { echo 'pre-push refused a clean new main' >&2; exit 1; }
 
 assert_push_refused() {
-    local label="$1" output
+    local label="$1" output remote=origin
     shift
-    if output=$(hook_git push origin "$@" 2>&1); then
+    if (( $# == 2 )); then remote="$1"; shift; fi
+    if output=$(hook_git push "$remote" "$@" 2>&1); then
         echo "pre-push accepted $label" >&2; exit 1
     fi
     if [[ "$output" != *'potential secret'* || "$output" == *"$credential"* ]]; then
@@ -291,6 +292,12 @@ commit_then_remove key-name placeholder signing.key
 if hook_git push -q origin key-name >/dev/null 2>&1; then
     echo 'pre-push accepted a removed credential file name' >&2; exit 1
 fi
+
+# A remote given as a path with a space is one argument, not extra revisions.
+git init -q --bare "$TEMP/spaced remote"
+assert_push_refused 'a removed secret pushed to a path with a space' "$TEMP/spaced remote" new-branch
+hook_git push -q "$TEMP/spaced remote" main >/dev/null 2>&1 \
+    || { echo 'pre-push refused a clean push to a path with a space' >&2; exit 1; }
 
 hook_git checkout -q -b clean main
 printf 'clean\n' >"$HOOK_REPO/clean.txt"; hook_git add clean.txt; hook_git commit -q -m clean
