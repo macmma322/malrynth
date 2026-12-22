@@ -334,6 +334,18 @@ unsafe fn lapic_is_in_service(vector: u8) -> bool {
     (word & mask) != 0
 }
 
+/// Acknowledges a vector without an assigned source only if the Local APIC really delivered it.
+#[inline]
+unsafe fn lapic_eoi_if_in_service(disposition: InterruptDisposition, vector: u8) {
+    // SAFETY: caller is the interrupt dispatcher with `IF == 0`, so a set `ISR` bit for `vector`
+    // belongs to the interrupt being handled and an `EOI` cannot retire an unrelated one.
+    unsafe {
+        if disposition.needs_lapic_eoi(lapic_is_in_service(vector)) {
+            lapic_send_eoi();
+        }
+    }
+}
+
 /// Samples the lock-free monotonic clock (`None` before M1D clock initialization).
 #[must_use]
 pub fn monotonic_now() -> Option<MonotonicObservation> {
@@ -415,8 +427,10 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
         }
         InterruptDisposition::LocalApicSpurious => {
             // Architectural rule (Intel SDM Vol. 3A §10.9): spurious interrupts do NOT set an `ISR`
-            // bit and MUST NOT write `EOI`.
+            // bit and MUST NOT write `EOI`. A set bit means a real source used this vector.
             SPURIOUS_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: dispatcher context with `IF == 0`.
+            unsafe { lapic_eoi_if_in_service(disposition, vector) };
         }
         InterruptDisposition::LegacyPicQuarantined {
             vector,
@@ -424,6 +438,8 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
             likely_spurious,
         } => {
             LEGACY_PIC_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: dispatcher context with `IF == 0`; 8259A deliveries leave the `ISR` bit clear.
+            unsafe { lapic_eoi_if_in_service(disposition, vector) };
             if !likely_spurious && LOGGED_UNEXPECTED_IRQS.fetch_add(1, Ordering::Relaxed) < 4 {
                 println!(
                     "M1D warn: quarantined legacy 8259A PIC vector {vector:#04x} (IRQ{irq_line})"
@@ -434,11 +450,7 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
             UNASSIGNED_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
             // SAFETY: read `ISR` before deciding whether this vector came from the Local APIC so
             // software `INT n` or external glitches never corrupt an unrelated `ISR` priority slot.
-            unsafe {
-                if lapic_is_in_service(vec) {
-                    lapic_send_eoi();
-                }
-            }
+            unsafe { lapic_eoi_if_in_service(disposition, vec) };
             if LOGGED_UNEXPECTED_IRQS.fetch_add(1, Ordering::Relaxed) < 4 {
                 println!("M1D warn: unassigned external interrupt vector {vec:#04x}");
             }

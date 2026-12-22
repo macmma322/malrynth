@@ -222,7 +222,7 @@ pub enum InterruptDisposition {
     IoApicRouted,
     /// Local APIC internal error interrupt (`0xFE`).
     LocalApicError,
-    /// Local APIC spurious interrupt (`0xFF`, **never** send `EOI`).
+    /// Local APIC spurious vector (`0xFF`; a genuine spurious interrupt **never** gets an `EOI`).
     LocalApicSpurious,
     /// Unassigned external interrupt vector (`0x32..=0xFD`).
     UnassignedExternal(u8),
@@ -263,6 +263,19 @@ impl InterruptDisposition {
             self,
             Self::LocalApicTimer | Self::IoApicRouted | Self::LocalApicError
         )
+    }
+
+    /// Returns whether the dispatcher must write `EOI`, given the vector's Local APIC `ISR` bit.
+    ///
+    /// Spurious, quarantined and unassigned vectors are acknowledged only when in service: a real
+    /// Local APIC delivery would otherwise block its priority class, while a genuine spurious or
+    /// 8259A interrupt leaves the bit clear and an `EOI` would retire an unrelated interrupt.
+    #[must_use]
+    pub const fn needs_lapic_eoi(self, in_service: bool) -> bool {
+        match self {
+            Self::CpuException(_) => false,
+            _ => in_service || self.requires_unconditional_lapic_eoi(),
+        }
     }
 
     /// Returns whether this external interrupt counts toward [`UNEXPECTED_IRQ_STORM_LIMIT`].
@@ -616,6 +629,27 @@ mod tests {
             InterruptDisposition::classify(0x80),
             InterruptDisposition::UnassignedExternal(0x80)
         );
+    }
+
+    #[test]
+    fn eoi_follows_in_service_bit_for_vectors_without_an_assigned_source() {
+        for vector in 0..=u8::MAX {
+            let disposition = InterruptDisposition::classify(vector);
+            let assigned = matches!(
+                vector,
+                LAPIC_TIMER_VECTOR | IOAPIC_ROUTED_VECTOR | LAPIC_ERROR_VECTOR
+            );
+            assert_eq!(
+                disposition.needs_lapic_eoi(true),
+                vector >= 32,
+                "in service, vector {vector:#04x}"
+            );
+            assert_eq!(
+                disposition.needs_lapic_eoi(false),
+                assigned,
+                "not in service, vector {vector:#04x}"
+            );
+        }
     }
 
     #[test]
