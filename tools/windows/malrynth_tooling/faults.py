@@ -152,7 +152,7 @@ def _rebuild_fault_kernel_only(
     res = subprocess.run(
         [
             "cargo",
-            "build",
+            "build", "--locked",
             "-p",
             "malrynth-kernel",
             "--target",

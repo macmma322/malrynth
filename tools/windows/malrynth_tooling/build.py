@@ -61,7 +61,7 @@ def _build_image(
     loader_env["CARGO_TARGET_DIR"] = str(target_dir)
 
     res = subprocess.run(
-        ["cargo", "build", "-p", "malboot", "--target", TARGET_LOADER, *profile_flag],
+        ["cargo", "build", "--locked", "-p", "malboot", "--target", TARGET_LOADER, *profile_flag],
         cwd=str(cfg.root),
         env=loader_env,
     )
@@ -92,7 +92,7 @@ def _build_image(
         kernel_env.pop("MALRYNTH_FAULT_CASE", None)
 
     res = subprocess.run(
-        ["cargo", "build", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, *profile_flag, *kernel_features],
+        ["cargo", "build", "--locked", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, *profile_flag, *kernel_features],
         cwd=str(cfg.root),
         env=kernel_env,
     )

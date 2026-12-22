@@ -21,7 +21,7 @@ fi
 failures=0
 for case_name in "${CASES[@]}"; do
     info "building fault-test case ${case_name}"
-    RUSTFLAGS="${KERNEL_RUSTFLAGS}" MALRYNTH_FAULT_CASE="${case_name}" cargo build \
+    RUSTFLAGS="${KERNEL_RUSTFLAGS}" MALRYNTH_FAULT_CASE="${case_name}" cargo build --locked \
         -p malrynth-kernel --target "${TARGET_KERNEL}" --release --features fault-test >/dev/null
     cp -f "${CARGO_TARGET_DIR}/${TARGET_KERNEL}/release/malrynth-kernel" \
         "${ESP_DIR}/malrynth/kernel.elf"

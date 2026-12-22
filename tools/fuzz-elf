@@ -20,8 +20,8 @@ for arg in "$@"; do
 done
 
 if (( has_corpus_arg == 0 )); then
-    exec cargo run --offline --manifest-path "${MANIFEST}" --release -- \
+    exec cargo run --locked --offline --manifest-path "${MANIFEST}" --release -- \
         --corpus-dir "${DEFAULT_CORPUS}" "$@"
 else
-    exec cargo run --offline --manifest-path "${MANIFEST}" --release -- "$@"
+    exec cargo run --locked --offline --manifest-path "${MANIFEST}" --release -- "$@"
 fi

@@ -11,6 +11,8 @@ and deliberately differ between the two definitions (see `.cargo/config.toml`).
 
 from __future__ import annotations
 
+import ast
+import re
 import shutil
 import subprocess
 import sys
@@ -157,6 +159,42 @@ class TestFlagContract(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 shell_markers = tuple(line.strip() for line in res.stdout.splitlines() if line.strip())
                 self.assertEqual(shell_markers, stage_required_markers(stage))
+
+
+class TestCargoIsLocked(unittest.TestCase):
+    """Every cargo call that resolves dependencies must honour the committed lock file."""
+
+    SUBCOMMANDS = ("build", "clippy", "test", "run", "check")
+
+    def test_shell_tools_and_workflows_pass_locked(self) -> None:
+        call = re.compile(r"\bcargo (?:%s)\b" % "|".join(self.SUBCOMMANDS))
+        files = [p for p in (_repo_root / "tools").iterdir() if p.is_file()]
+        files += sorted((_repo_root / "tools" / "hooks").iterdir())
+        files += sorted((_repo_root / ".github" / "workflows").glob("*.yml"))
+        found = 0
+        for path in files:
+            text = path.read_text(encoding="utf-8").replace("\\\n", " ")
+            for line in text.splitlines():
+                if line.lstrip().startswith("#") or not call.search(line):
+                    continue
+                found += 1
+                with self.subTest(file=path.name, line=line.strip()):
+                    self.assertIn("--locked", line.split(" -- ")[0])
+        self.assertGreaterEqual(found, 12, "the scan no longer finds the cargo calls")
+
+    def test_python_tooling_passes_locked(self) -> None:
+        found = 0
+        for path in sorted((_tools_dir / "malrynth_tooling").glob("*.py")):
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if not isinstance(node, ast.List):
+                    continue
+                words = [e.value if isinstance(e, ast.Constant) else None for e in node.elts]
+                if words[:1] != ["cargo"] or len(words) < 2 or words[1] not in self.SUBCOMMANDS:
+                    continue
+                found += 1
+                with self.subTest(file=path.name, line=node.lineno):
+                    self.assertIn("--locked", words)
+        self.assertGreaterEqual(found, 11, "the scan no longer finds the cargo calls")
 
 
 if __name__ == "__main__":

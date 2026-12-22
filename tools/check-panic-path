@@ -32,7 +32,7 @@ restore() {
 trap restore EXIT
 
 info "building kernel with panic-test"
-RUSTFLAGS="${KERNEL_RUSTFLAGS}" cargo build \
+RUSTFLAGS="${KERNEL_RUSTFLAGS}" cargo build --locked \
     -p malrynth-kernel --target "${TARGET_KERNEL}" --release --features panic-test >/dev/null
 
 cp -f "${CARGO_TARGET_DIR}/${TARGET_KERNEL}/release/malrynth-kernel" \
