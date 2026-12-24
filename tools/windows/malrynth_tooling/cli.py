@@ -235,7 +235,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     step("formatting", ["cargo", "fmt", "--all", "--", "--check"])
 
     # 2. Lint ABI
-    step("lint (abi, host)", ["cargo", "clippy", "-p", "malrynth-abi", "--all-targets", "--", "-D", "warnings"])
+    step("lint (abi, host)", ["cargo", "clippy", "--locked", "-p", "malrynth-abi", "--all-targets", "--", "-D", "warnings"])
 
     # 3. Lint Loader
     loader_env = os.environ.copy()
@@ -243,7 +243,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     loader_env.pop("RUSTFLAGS", None)
     step(
         "lint (loader)",
-        ["cargo", "clippy", "-p", "malboot", "--target", TARGET_LOADER, "--", "-D", "warnings"],
+        ["cargo", "clippy", "--locked", "-p", "malboot", "--target", TARGET_LOADER, "--", "-D", "warnings"],
         env=loader_env,
     )
 
@@ -253,7 +253,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     kernel_env.pop("RUSTFLAGS", None)
     step(
         "lint (kernel)",
-        ["cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, "--", "-D", "warnings"],
+        ["cargo", "clippy", "--locked", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, "--", "-D", "warnings"],
         env=kernel_env,
     )
 
@@ -261,7 +261,7 @@ def cmd_test(args: argparse.Namespace) -> int:
     step(
         "lint (kernel, panic-test)",
         [
-            "cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
+            "cargo", "clippy", "--locked", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
             "--features", "panic-test", "--", "-D", "warnings",
         ],
         env=kernel_env,
@@ -269,16 +269,16 @@ def cmd_test(args: argparse.Namespace) -> int:
     step(
         "lint (kernel, fault-test)",
         [
-            "cargo", "clippy", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
+            "cargo", "clippy", "--locked", "-p", "malrynth-kernel", "--target", TARGET_KERNEL,
             "--features", "fault-test", "--", "-D", "warnings",
         ],
         env=kernel_env,
     )
 
     # 6. Unit tests
-    step("unit tests (abi)", ["cargo", "test", "-p", "malrynth-abi"])
-    step("unit tests (loader memory map)", ["cargo", "test", "-p", "malboot", "--lib"])
-    step("unit tests (kernel memory)", ["cargo", "test", "-p", "malrynth-kernel", "--lib"])
+    step("unit tests (abi)", ["cargo", "test", "--locked", "-p", "malrynth-abi"])
+    step("unit tests (loader memory map)", ["cargo", "test", "--locked", "-p", "malboot", "--lib"])
+    step("unit tests (kernel memory)", ["cargo", "test", "--locked", "-p", "malrynth-kernel", "--lib"])
 
     # 7. Build
     print(format_info("build"))

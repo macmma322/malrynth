@@ -59,9 +59,13 @@ def _build_image(
     target_dir = cargo_target_dir.resolve() if cargo_target_dir else cfg.cargo_target_dir
     destination_esp = esp_dir.resolve() if esp_dir else cfg.esp_dir
     loader_env["CARGO_TARGET_DIR"] = str(target_dir)
+    if cargo_target_dir:
+        # Intermediates follow an overridden target directory, or an inherited build
+        # directory would let this build reuse another checkout's objects.
+        loader_env["CARGO_BUILD_BUILD_DIR"] = str(target_dir)
 
     res = subprocess.run(
-        ["cargo", "build", "-p", "malboot", "--target", TARGET_LOADER, *profile_flag],
+        ["cargo", "build", "--locked", "-p", "malboot", "--target", TARGET_LOADER, *profile_flag],
         cwd=str(cfg.root),
         env=loader_env,
     )
@@ -86,13 +90,15 @@ def _build_image(
     kernel_env["CARGO_ENCODED_RUSTFLAGS"] = cfg.kernel_encoded_rustflags
     kernel_env.pop("RUSTFLAGS", None)
     kernel_env["CARGO_TARGET_DIR"] = str(target_dir)
+    if cargo_target_dir:
+        kernel_env["CARGO_BUILD_BUILD_DIR"] = str(target_dir)
     if fault_test_case is not None:
         kernel_env["MALRYNTH_FAULT_CASE"] = fault_test_case
     else:
         kernel_env.pop("MALRYNTH_FAULT_CASE", None)
 
     res = subprocess.run(
-        ["cargo", "build", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, *profile_flag, *kernel_features],
+        ["cargo", "build", "--locked", "-p", "malrynth-kernel", "--target", TARGET_KERNEL, *profile_flag, *kernel_features],
         cwd=str(cfg.root),
         env=kernel_env,
     )

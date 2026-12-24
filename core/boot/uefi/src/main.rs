@@ -244,7 +244,8 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     let system_table = uefi::table::system_table_raw().map_or(0, |p| p.as_ptr() as u64);
 
     // ---- 4b. Pre-flight the memory map WHILE THE CONSOLE STILL EXISTS -------------
-    // The handoff array is fixed size, so an oversized firmware map must be refused. It has
+    // The handoff array is fixed size, so an oversized firmware map must be refused, and so
+    // must a map whose descriptors describe impossible addresses. It has
     // to be refused *here*: after ExitBootServices there is no console, so a refusal there
     // could not be printed, could not emit the failure marker, and would leave the boot to
     // be diagnosed as an unexplained timeout.
@@ -257,7 +258,6 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
         e.status()
     })?;
     let observed = preflight.len();
-    drop(preflight);
     if let Err(error) = memory_map_fits(observed, MAX_MEMORY_REGIONS, MEMORY_MAP_HEADROOM) {
         uefi::println!(
             "malboot: {} -- {observed} descriptors, capacity {MAX_MEMORY_REGIONS}, \
@@ -266,6 +266,18 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
         );
         return Err(Status::BUFFER_TOO_SMALL);
     }
+    // SAFETY: `regions_ptr` was allocated for MAX_MEMORY_REGIONS entries and zeroed, nothing
+    // else references it, and it lives in LOADER_DATA, which survives ExitBootServices.
+    let regions = unsafe { core::slice::from_raw_parts_mut(regions_ptr, MAX_MEMORY_REGIONS) };
+    // The output is only a rehearsal; step 6 overwrites it from the final map.
+    if let Err(error) = normalise_memory_map(&preflight, regions, low, high) {
+        uefi::println!(
+            "malboot: firmware memory map rejected: {}",
+            error.describe()
+        );
+        return Err(Status::LOAD_ERROR);
+    }
+    drop(preflight);
 
     uefi::println!("malboot: exiting boot services");
 
@@ -278,14 +290,11 @@ fn boot_malrynth() -> Result<core::convert::Infallible, Status> {
     let memory_map = unsafe { boot::exit_boot_services(Some(MemoryType::LOADER_DATA)) };
 
     // ---- 6. Normalise the memory map ----------------------------------------------
-    // SAFETY: `regions_ptr` was allocated for MAX_MEMORY_REGIONS entries and zeroed; it
-    // lives in LOADER_DATA, which survives ExitBootServices.
-    let regions = unsafe { core::slice::from_raw_parts_mut(regions_ptr, MAX_MEMORY_REGIONS) };
     let (region_count, usable_bytes) = match normalise_memory_map(&memory_map, regions, low, high) {
         Ok(normalised) => normalised,
-        // Unreachable in practice: 4b already proved the map fits with MEMORY_MAP_HEADROOM
-        // descriptors to spare, and the arithmetic cases require a firmware map that
-        // describes impossible addresses.
+        // Unreachable in practice: 4b already normalised the pre-flight map without error and
+        // with MEMORY_MAP_HEADROOM descriptors to spare, so this needs firmware that corrupts
+        // its map between the two reads.
         //
         // It is handled rather than propagated because propagating is actively wrong here.
         // `?` would unwind to `main`, which would `println!` to a console that no longer
@@ -394,14 +403,15 @@ const fn pages_for(bytes: u64) -> usize {
     bytes.div_ceil(4096) as usize
 }
 
-/// Converts the final UEFI memory map into Malrynth memory regions.
+/// Converts a UEFI memory map into Malrynth memory regions.
 ///
-/// Runs **after** `ExitBootServices`, so it must not allocate, log, or call any service.
+/// Runs on the pre-flight map and again on the final map **after** `ExitBootServices`, so it
+/// must not allocate, log, or call any service.
 /// Returns the number of regions written and the total usable byte count.
 ///
 /// The error is deliberately a `MemoryMapError` rather than a `Status`: a `Status` implies it
 /// can be handed back to firmware, and by the time this runs there is no firmware to hand it
-/// to. The caller has exactly one defined response, and it is not to return.
+/// to. The post-exit caller has exactly one defined response, and it is not to return.
 fn normalise_memory_map(
     memory_map: &impl MemoryMap,
     out: &mut [MemoryRegion],
@@ -473,24 +483,8 @@ fn discover_framebuffer() -> Option<Framebuffer> {
 }
 
 fn cpuid_leaf(leaf: u32) -> (u32, u32, u32, u32) {
-    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-    // SAFETY: `cpuid` is deterministic CPU identification; `rbx` is preserved via `r9`
-    // because LLVM reserves `rbx` across inline assembly on x86-64.
-    unsafe {
-        core::arch::asm!(
-            "mov r9, rbx",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "mov rbx, r9",
-            inout("eax") leaf => eax,
-            ebx_out = out(reg) ebx,
-            inout("ecx") 0u32 => ecx,
-            out("edx") edx,
-            out("r9") _,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    (eax, ebx, ecx, edx)
+    let regs = core::arch::x86_64::__cpuid_count(leaf, 0);
+    (regs.eax, regs.ebx, regs.ecx, regs.edx)
 }
 
 /// Verifies that the CPU supports NX (`IA32_EFER.NXE`) and is currently in 4-level paging

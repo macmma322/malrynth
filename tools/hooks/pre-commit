@@ -5,6 +5,8 @@
 # see docs/adr/ADR-0002-branching-and-release-model.md.
 set -Eeuo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
+# Test seam of the scanner: a hook must always scan the repository it runs in.
+unset MALRYNTH_SCAN_ROOT
 
 "${ROOT}/tools/scan-secrets" --staged || exit 1
 

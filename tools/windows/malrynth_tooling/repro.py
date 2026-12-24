@@ -48,7 +48,12 @@ def check_reproducible(repo_root: Path | None = None) -> int:
 
         print(format_info("building at alternate path"))
         alt_cfg = MalrynthConfig(alt_root)
-        if build_image(alt_cfg.root) != 0:
+        # MalrynthConfig honours CARGO_TARGET_DIR; inherited, both builds would share artifacts.
+        alt_target = alt_cfg.root / "target"
+        if alt_target == primary_cfg.cargo_target_dir:
+            print(format_fail("alternate and primary builds share a target directory"), file=sys.stderr)
+            return 1
+        if build_image(alt_cfg.root, cargo_target_dir=alt_target) != 0:
             print(format_fail("alternate build failed"), file=sys.stderr)
             return 1
 

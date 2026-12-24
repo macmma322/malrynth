@@ -17,18 +17,18 @@ use malrynth_kernel::interrupts::{
     InterruptDisposition, LAPIC_ERROR_VECTOR, LAPIC_REG_EOI, LAPIC_REG_ESR, LAPIC_REG_ID,
     LAPIC_REG_IRR_BASE, LAPIC_REG_ISR_BASE, LAPIC_REG_LVT_CMCI, LAPIC_REG_LVT_ERROR,
     LAPIC_REG_LVT_LINT0, LAPIC_REG_LVT_LINT1, LAPIC_REG_LVT_PMC, LAPIC_REG_LVT_THERMAL,
-    LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR,
-    LAPIC_REG_TIMER_CURRENT_COUNT, LAPIC_REG_TIMER_DIVIDE, LAPIC_REG_TIMER_INIT_COUNT,
-    LAPIC_REG_TPR, LAPIC_REG_VERSION, LAPIC_SPURIOUS_VECTOR, LAPIC_TIMER_VECTOR,
-    LEGACY_PIC_VECTOR_BASE, LVT_MASKED, TIMER_DIVIDE_BY_16, decode_lapic_version, encode_lvt_timer,
-    encode_svr, lapic_isr_offset_and_mask, validate_apic_base_msr, validate_bsp_identity,
+    LAPIC_REG_LVT_TIMER, LAPIC_REG_SVR, LAPIC_REG_TIMER_CURRENT_COUNT, LAPIC_REG_TIMER_DIVIDE,
+    LAPIC_REG_TIMER_INIT_COUNT, LAPIC_REG_TPR, LAPIC_REG_VERSION, LAPIC_SPURIOUS_VECTOR,
+    LAPIC_TIMER_VECTOR, LEGACY_PIC_VECTOR_BASE, LVT_MASKED, TIMER_DIVIDE_BY_16,
+    decode_lapic_version, encode_lvt_timer, encode_svr, is_unexpected_irq_storm,
+    lapic_isr_offset_and_mask, validate_apic_base_msr, validate_bsp_identity,
     xapic_offset_to_x2apic_msr,
 };
 use malrynth_kernel::time::{
     BootIrqPollBudget, CalibrationSource, MAX_PLAUSIBLE_LAPIC_TIMER_HZ, MAX_PLAUSIBLE_TSC_HZ,
     MIN_PLAUSIBLE_LAPIC_TIMER_HZ, MIN_PLAUSIBLE_TSC_HZ, MonotonicObservation, TimeCalibration,
-    compute_periodic_initial_count, decode_cpuid_15h,
-    median_and_spread_ppm, pit_window_ticks_to_hz, ticks_to_nanos_saturating,
+    compute_periodic_initial_count, decode_cpuid_15h, median_and_spread_ppm,
+    pit_window_ticks_to_hz, ticks_to_nanos_saturating,
 };
 
 // Legacy 8259A PIC ports.
@@ -76,6 +76,8 @@ static LAST_LAPIC_ESR: AtomicU32 = AtomicU32::new(0);
 static LEGACY_PIC_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static UNASSIGNED_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 static LOGGED_UNEXPECTED_IRQS: AtomicU32 = AtomicU32::new(0);
+/// Unexpected interrupts since main context last opened an IRQ window.
+static WINDOW_UNEXPECTED_IRQS: AtomicU32 = AtomicU32::new(0);
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -331,6 +333,23 @@ unsafe fn lapic_is_in_service(vector: u8) -> bool {
     (word & mask) != 0
 }
 
+/// Acknowledges a vector without an assigned source only if the Local APIC really delivered it.
+///
+/// # Safety
+///
+/// Must be called from the external interrupt dispatcher for `vector`, with `RFLAGS.IF == 0`,
+/// after the Local APIC access mode has been initialised (before that the `ISR` read is inert).
+#[inline]
+unsafe fn lapic_eoi_if_in_service(disposition: InterruptDisposition, vector: u8) {
+    // SAFETY: caller is the interrupt dispatcher with `IF == 0`, so a set `ISR` bit for `vector`
+    // belongs to the interrupt being handled and an `EOI` cannot retire an unrelated one.
+    unsafe {
+        if disposition.needs_lapic_eoi(lapic_is_in_service(vector)) {
+            lapic_send_eoi();
+        }
+    }
+}
+
 /// Samples the lock-free monotonic clock (`None` before M1D clock initialization).
 #[must_use]
 pub fn monotonic_now() -> Option<MonotonicObservation> {
@@ -359,11 +378,34 @@ pub fn monotonic_now() -> Option<MonotonicObservation> {
     })
 }
 
+/// Halts with a diagnostic when unexpected interrupts keep firing within one IRQ window, because
+/// main context then cannot reach its deadline check.
+fn guard_unexpected_irq_storm(vector: u8) {
+    let count = WINDOW_UNEXPECTED_IRQS
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    if is_unexpected_irq_storm(count) {
+        println!(
+            "FATAL: M1D interrupt storm: {count} unexpected interrupts in one IRQ window, last vector {vector:#04x}"
+        );
+        // The storm can only fire inside a finite IRQ window, where main context is not drawing,
+        // so the one-shot fatal banner is free; without it a machine with no COM1 just freezes.
+        crate::fatal_post_cr3_halt(
+            "M1D INTERRUPT STORM",
+            "UNEXPECTED INTERRUPTS KEEP FIRING - SEE SERIAL",
+        );
+    }
+}
+
 /// Central dispatcher for external interrupt vectors (`32..=255`) invoked from `.Lmalrynth_exc_common`
 /// with `RFLAGS.IF == 0` and all 15 GPRs saved on the guarded kernel stack.
 pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
     let vector = u8::try_from(frame.vector).unwrap_or(LAPIC_SPURIOUS_VECTOR);
-    match InterruptDisposition::classify(vector) {
+    let disposition = InterruptDisposition::classify(vector);
+    if disposition.counts_toward_storm() {
+        guard_unexpected_irq_storm(vector);
+    }
+    match disposition {
         InterruptDisposition::LocalApicTimer => {
             TIMER_IRQ_TICKS.fetch_add(1, Ordering::AcqRel);
             let _ = monotonic_now();
@@ -393,8 +435,10 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
         }
         InterruptDisposition::LocalApicSpurious => {
             // Architectural rule (Intel SDM Vol. 3A §10.9): spurious interrupts do NOT set an `ISR`
-            // bit and MUST NOT write `EOI`.
+            // bit and MUST NOT write `EOI`. A set bit means a real source used this vector.
             SPURIOUS_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: dispatcher context with `IF == 0`.
+            unsafe { lapic_eoi_if_in_service(disposition, vector) };
         }
         InterruptDisposition::LegacyPicQuarantined {
             vector,
@@ -402,6 +446,8 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
             likely_spurious,
         } => {
             LEGACY_PIC_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: dispatcher context with `IF == 0`; 8259A deliveries leave the `ISR` bit clear.
+            unsafe { lapic_eoi_if_in_service(disposition, vector) };
             if !likely_spurious && LOGGED_UNEXPECTED_IRQS.fetch_add(1, Ordering::Relaxed) < 4 {
                 println!(
                     "M1D warn: quarantined legacy 8259A PIC vector {vector:#04x} (IRQ{irq_line})"
@@ -412,11 +458,7 @@ pub(crate) fn dispatch_external_interrupt(frame: &mut ExceptionFrame) {
             UNASSIGNED_IRQ_COUNT.fetch_add(1, Ordering::AcqRel);
             // SAFETY: read `ISR` before deciding whether this vector came from the Local APIC so
             // software `INT n` or external glitches never corrupt an unrelated `ISR` priority slot.
-            unsafe {
-                if lapic_is_in_service(vec) {
-                    lapic_send_eoi();
-                }
-            }
+            unsafe { lapic_eoi_if_in_service(disposition, vec) };
             if LOGGED_UNEXPECTED_IRQS.fetch_add(1, Ordering::Relaxed) < 4 {
                 println!("M1D warn: unassigned external interrupt vector {vec:#04x}");
             }
@@ -452,6 +494,7 @@ pub(crate) unsafe fn vector_outstanding(vector: u8) -> bool {
 
 /// Opens a finite IRQ window when the IDT and guarded stack are active and IF is clear.
 pub(crate) unsafe fn poll_boot_irqs() {
+    WINDOW_UNEXPECTED_IRQS.store(0, Ordering::Relaxed);
     // SAFETY: caller ensures interrupt dispatch is initialized; CLI restores IF == 0.
     unsafe { asm!("sti", "nop", ".rept 8", "pause", ".endr", "cli") };
 }
@@ -657,7 +700,8 @@ fn verify_gpr_snapshot(snap: &IrqGprSnapshot) -> bool {
 ///
 /// Must be called once on the bootstrap CPU *after* M1C has installed the 256-entry IDT and
 /// guarded stacks, with `RFLAGS.IF == 0`, and with `xapic_mmio_virt` mapped `MmioUncached` (`4 KiB`)
-/// whenever `IA32_APIC_BASE` operates in `XApicMmio` mode.
+/// whenever `IA32_APIC_BASE` operates in `XApicMmio` mode. Every I/O APIC redirection entry must
+/// already be masked (`ioapic::mask_all_entries`), because this function opens IRQ windows.
 pub unsafe fn initialize_and_verify(
     max_phys_bits: u8,
     xapic_mmio_virt: Option<u64>,
@@ -846,6 +890,7 @@ pub unsafe fn initialize_and_verify(
         }
         let ticks_before = TIMER_IRQ_TICKS.load(Ordering::Acquire);
         let mut snap = IrqGprSnapshot::default();
+        WINDOW_UNEXPECTED_IRQS.store(0, Ordering::Relaxed);
         // SAFETY: IDT and guarded stacks are active. The assembly opens a finite IRQ window
         // with all 15 GPR sentinels live, snapshots GPRs and RSP, and returns with IF == 0.
         unsafe {

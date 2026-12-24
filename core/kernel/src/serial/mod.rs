@@ -11,6 +11,7 @@
 use crate::arch::x86_64::{inb, outb};
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
+use malrynth_kernel::{UART_LSR_FLOATING_BUS, uart_wait_transmit_ready};
 
 /// I/O port base of COM1 on IBM-PC-compatible hardware, including QEMU's `q35` machine.
 const COM1_BASE: u16 = 0x3F8;
@@ -24,10 +25,6 @@ const REG_MODEM_CTRL: u16 = 4; // Modem control.
 const REG_LINE_STATUS: u16 = 5; // Line status (read).
 const REG_SCRATCH: u16 = 7; // 16550A scratchpad register (read/write presence check).
 
-/// Line Status Register bit 5: transmit holding register empty.
-const LSR_THR_EMPTY: u8 = 1 << 5;
-/// Floating x86 ISA I/O bus value returned when no 16550 UART decodes `COM1_BASE`.
-const LSR_FLOATING_BUS: u8 = 0xFF;
 /// Line Control Register bit 7: Divisor Latch Access Bit.
 const LCR_DLAB: u8 = 1 << 7;
 /// Line Control Register value for 8 data bits, no parity, 1 stop bit.
@@ -79,33 +76,27 @@ impl SerialPort {
             let lcr = inb(self.base + REG_LINE_CTRL);
             let lsr = inb(self.base + REG_LINE_STATUS);
             let present =
-                lcr == LCR_8N1 && lsr != LSR_FLOATING_BUS && scr_a == 0x5A && scr_b == 0xA5;
+                lcr == LCR_8N1 && lsr != UART_LSR_FLOATING_BUS && scr_a == 0x5A && scr_b == 0xA5;
             COM1_UNAVAILABLE.store(!present, Ordering::Release);
         }
     }
 
-    /// Writes one byte, spinning until the transmit holding register is empty when `COM1` was
-    /// verified present during [`Self::init`].
+    /// Writes one byte once the transmit holding register is empty. If the port floats or stays
+    /// busy past the poll limit, drops the byte and marks `COM1` unavailable, so a stuck UART
+    /// cannot hang normal, panic, or exception output.
     pub fn write_byte(self, byte: u8) {
         if COM1_UNAVAILABLE.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: reads the documented Line Status Register and writes the transmit
-        // register of the UART at `self.base`; neither has side effects beyond the UART.
-        unsafe {
-            loop {
-                let lsr = inb(self.base + REG_LINE_STATUS);
-                if lsr == LSR_FLOATING_BUS {
-                    COM1_UNAVAILABLE.store(true, Ordering::Release);
-                    return;
-                }
-                if (lsr & LSR_THR_EMPTY) != 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
-            outb(self.base + REG_DATA, byte);
+        // SAFETY: reads the documented Line Status Register of the UART at `self.base`, which has
+        // no side effects beyond the UART.
+        if !uart_wait_transmit_ready(|| unsafe { inb(self.base + REG_LINE_STATUS) }) {
+            COM1_UNAVAILABLE.store(true, Ordering::Release);
+            return;
         }
+        // SAFETY: writes the transmit register of the UART at `self.base`, which just reported
+        // that it can accept a byte.
+        unsafe { outb(self.base + REG_DATA, byte) };
     }
 
     /// Writes a string, translating `\n` to CRLF so terminals render it correctly.

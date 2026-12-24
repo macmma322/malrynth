@@ -41,20 +41,20 @@ if command -v python3 >/dev/null 2>&1; then
         python3 -m unittest discover -s "${MALRYNTH_ROOT}/tests/windows-tooling"
 fi
 step "formatting"       cargo fmt --all -- --check
-step "lint (abi, host)" cargo clippy -p malrynth-abi --all-targets -- -D warnings
+step "lint (abi, host)" cargo clippy --locked -p malrynth-abi --all-targets -- -D warnings
 step "lint (loader)"    env RUSTFLAGS="${LOADER_RUSTFLAGS}" \
-    cargo clippy -p malboot --target "${TARGET_LOADER}" -- -D warnings
+    cargo clippy --locked -p malboot --target "${TARGET_LOADER}" -- -D warnings
 step "lint (kernel)"    env RUSTFLAGS="${KERNEL_RUSTFLAGS}" \
-    cargo clippy -p malrynth-kernel --target "${TARGET_KERNEL}" -- -D warnings
+    cargo clippy --locked -p malrynth-kernel --target "${TARGET_KERNEL}" -- -D warnings
 # The panic-test configuration is compiled in CI too: a cfg that only ever builds locally
 # is a cfg that silently rots.
 step "lint (kernel, panic-test)" env RUSTFLAGS="${KERNEL_RUSTFLAGS}" \
-    cargo clippy -p malrynth-kernel --target "${TARGET_KERNEL}" --features panic-test -- -D warnings
+    cargo clippy --locked -p malrynth-kernel --target "${TARGET_KERNEL}" --features panic-test -- -D warnings
 step "lint (kernel, fault-test)" env RUSTFLAGS="${KERNEL_RUSTFLAGS}" \
-    cargo clippy -p malrynth-kernel --target "${TARGET_KERNEL}" --features fault-test -- -D warnings
-step "unit tests (abi)" cargo test -p malrynth-abi
-step "unit tests (loader memory map)" cargo test -p malboot --lib
-step "unit tests (kernel memory)" cargo test -p malrynth-kernel --lib
+    cargo clippy --locked -p malrynth-kernel --target "${TARGET_KERNEL}" --features fault-test -- -D warnings
+step "unit tests (abi)" cargo test --locked -p malrynth-abi
+step "unit tests (loader memory map)" cargo test --locked -p malboot --lib
+step "unit tests (kernel memory)" cargo test --locked -p malrynth-kernel --lib
 step "build"            "${MALRYNTH_ROOT}/tools/build"
 
 if [[ "${SKIP_BOOT}" == "0" ]]; then

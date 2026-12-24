@@ -209,26 +209,11 @@ impl CpuPagingInfo {
     }
 }
 
-/// Executes `CPUID` with `eax = leaf` and `ecx = subleaf`, preserving `rbx`.
+/// Executes `CPUID` with `eax = leaf` and `ecx = subleaf`, returning `(eax, ebx, ecx, edx)`.
 #[must_use]
 pub fn cpuid(leaf: u32, subleaf: u32) -> (u32, u32, u32, u32) {
-    let (eax, ebx, ecx, edx): (u32, u32, u32, u32);
-    // SAFETY: `cpuid` is unprivileged and side-effect free; `rbx` is saved/restored in `r9`.
-    unsafe {
-        asm!(
-            "mov r9, rbx",
-            "cpuid",
-            "mov {ebx_out:e}, ebx",
-            "mov rbx, r9",
-            inout("eax") leaf => eax,
-            ebx_out = out(reg) ebx,
-            inout("ecx") subleaf => ecx,
-            out("edx") edx,
-            out("r9") _,
-            options(nomem, nostack, preserves_flags),
-        );
-    }
-    (eax, ebx, ecx, edx)
+    let regs = core::arch::x86_64::__cpuid_count(leaf, subleaf);
+    (regs.eax, regs.ebx, regs.ecx, regs.edx)
 }
 
 /// Queries CPU vendor, brand, `MAXPHYADDR`, and paging feature support via `CPUID`.

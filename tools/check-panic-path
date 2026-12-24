@@ -32,17 +32,21 @@ restore() {
 trap restore EXIT
 
 info "building kernel with panic-test"
-RUSTFLAGS="${KERNEL_RUSTFLAGS}" cargo build \
+RUSTFLAGS="${KERNEL_RUSTFLAGS}" cargo build --locked \
     -p malrynth-kernel --target "${TARGET_KERNEL}" --release --features panic-test >/dev/null
 
 cp -f "${CARGO_TARGET_DIR}/${TARGET_KERNEL}/release/malrynth-kernel" \
       "${ESP_DIR}/malrynth/kernel.elf"
 
 info "booting the panic-test kernel (stage=${STAGE}, expected to FAIL)"
-"${MALRYNTH_ROOT}/tools/run-qemu" --stage "${STAGE}" --timeout 60 --quiet >/dev/null 2>&1 || true
-
 LOG="${BUILD_DIR}/serial.log"
-[[ -f "${LOG}" ]] || die "no serial log produced"
+# A log left by an earlier run must never stand in for this boot.
+rm -f "${LOG}"
+# A deliberate panic makes the runner exit non-zero; a fresh non-empty log is what proves it ran.
+runner_rc=0
+"${MALRYNTH_ROOT}/tools/run-qemu" --stage "${STAGE}" --timeout 60 --quiet \
+    --serial-log "${LOG}" >/dev/null 2>&1 || runner_rc=$?
+[[ -s "${LOG}" ]] || die "emulator runner did not produce a serial log (exit ${runner_rc})"
 CLEAN="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\x1b\[=[0-9]*h//g' -e 's/\r//g' "${LOG}")"
 
 failures=0

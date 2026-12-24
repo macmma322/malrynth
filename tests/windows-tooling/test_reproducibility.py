@@ -52,7 +52,7 @@ class TestReproducibility(unittest.TestCase):
                     shutil.copy2(src, dst)
 
             alt_cfg = MalrynthConfig(alt_root)
-            ret_alt = build_image(alt_cfg.root)
+            ret_alt = build_image(alt_cfg.root, cargo_target_dir=alt_cfg.root / "target")
             self.assertEqual(ret_alt, 0, "Alternate build failed")
 
             alt_kernel = alt_cfg.esp_dir / "malrynth" / "kernel.elf"

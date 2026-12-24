@@ -12,7 +12,9 @@ use malrynth_kernel::acpi::{
     discover_madt_phys_with_scratch, parse_madt_bytes, parse_rsdp, read_validated_sdt,
     validate_firmware_table_ownership, validate_mmio_aperture_non_ram,
 };
-use malrynth_kernel::framebuffer::{FramebufferError, MappedFramebuffer, ReservedFramebuffer};
+use malrynth_kernel::framebuffer::{
+    FramebufferError, MappedFramebuffer, PhysicalFramebuffer, ReservedFramebuffer,
+};
 use malrynth_kernel::memory::{
     Accounting, AddressSpace, BitmapAllocator, CanonicalRegion, DOUBLE_FAULT_STACK_BASE,
     DOUBLE_FAULT_STACK_SIZE, DirectMapTable, FrameRange, FrameSource, KERNEL_HEAP_BASE,
@@ -289,32 +291,14 @@ pub(crate) fn initialize(
         kind: OwnershipKind::KernelImage,
     };
     raw_count += 1;
-    // Reserve the GOP framebuffer only when its raw bounds do not overflow `u64` (so a hostile
-    // or malformed firmware GOP entry degrades framebuffer diagnostics cleanly rather than
-    // aborting physical memory canonicalization).
-    if info.framebuffer_present != 0
-        && info.framebuffer.size > 0
-        && info
-            .framebuffer
-            .base_phys
-            .checked_add(info.framebuffer.size)
-            .and_then(|end| PhysicalAddress::new(end).checked_align_up(PAGE_SIZE))
-            .is_some()
-    {
-        raw[raw_count] = RawRegion {
-            start: info.framebuffer.base_phys,
-            len: info.framebuffer.size,
-            kind: OwnershipKind::Framebuffer,
-        };
-        raw_count += 1;
-    }
 
     let (endpoints, canonical, alias_runs, direct_map) = early_buffers();
     let mut canonical_count = canonicalize(&raw[..raw_count], endpoints, canonical)?;
 
     // Parse MADT and validate both `IA32_APIC_BASE` and every MADT-reported I/O APIC MMIO page
     // *before* inserting `Reserved` overrides so malformed firmware tables cannot reclassify RAM,
-    // `BootInfo`, `KernelImage`, or `Framebuffer` pages as uncached MMIO.
+    // `BootInfo`, or `KernelImage` pages as uncached MMIO. The GOP framebuffer is not in this map
+    // yet, so a malformed GOP range cannot affect either step.
     let boot_madt = discover_boot_madt(
         info.acpi_rsdp_phys,
         max_phys_bits,
@@ -339,11 +323,13 @@ pub(crate) fn initialize(
         }
     }
 
-    // Reserve slots for `xapic_phys` (0..=1), `boot_madt.io_apics()` (0..=8), AND `AllocatorMetadata` (+1).
-    let extra_regions = usize::from(xapic_phys.is_some()) + boot_madt.io_apics().len() + 1;
+    // Reserve slots for `xapic_phys` (0..=1), `boot_madt.io_apics()` (0..=8), `Framebuffer` (+1),
+    // AND `AllocatorMetadata` (+1).
+    let extra_regions = usize::from(xapic_phys.is_some()) + boot_madt.io_apics().len() + 2;
     if raw_count + extra_regions > MAX_RAW_REGIONS {
         return Err(BootMemoryError::BadRegionCount);
     }
+    let device_mmio_start = raw_count;
     if let Some(apic_phys_base) = xapic_phys {
         raw[raw_count] = RawRegion {
             start: apic_phys_base,
@@ -357,6 +343,21 @@ pub(crate) fn initialize(
             start: io_apic.mmio_phys,
             len: PAGE_SIZE,
             kind: OwnershipKind::Reserved,
+        };
+        raw_count += 1;
+    }
+    // `canonical` still excludes the framebuffer, so this is a real check of what it would cover.
+    // A refused framebuffer is dropped here and boot continues on serial only.
+    let admitted_framebuffer = PhysicalFramebuffer::admit(
+        info,
+        &canonical[..canonical_count],
+        &raw[device_mmio_start..raw_count],
+    );
+    if let Ok(framebuffer) = admitted_framebuffer {
+        raw[raw_count] = RawRegion {
+            start: framebuffer.page_start_phys(),
+            len: framebuffer.mapped_page_bytes(),
+            kind: OwnershipKind::Framebuffer,
         };
         raw_count += 1;
     }
@@ -602,23 +603,10 @@ pub(crate) fn initialize(
         )?;
     }
 
-    // 5. Validate and map GOP framebuffer into the disjoint Explicit MMIO Window if present.
-    // Missing or unsupported GOP configurations degrade cleanly (`Err(FramebufferError)`) so
-    // headless servers and `-vga none` QEMU runs continue on serial without failing boot.
-    let framebuffer = ReservedFramebuffer::validate(info, canonical_slice).and_then(|reserved| {
-        let mut frame_src = BootstrapFrameSource {
-            allocator: &mut allocator,
-        };
-        MappedFramebuffer::map_into_mmio(
-            reserved,
-            &mut space,
-            direct_map,
-            &mut frame_src,
-            &mut table_mem,
-        )
-    });
-
-    // 5b. Map 4 KiB Local APIC register frame (`IA32_APIC_BASE`) as `MmioUncached` at the top of
+    // 5. Map mandatory MMIO before the optional framebuffer, so the framebuffer cannot starve it of
+    //    page-table frames. I/O APIC pages follow below the Local APIC page.
+    //
+    // 5a. Map 4 KiB Local APIC register frame (`IA32_APIC_BASE`) as `MmioUncached` at the top of
     //     the Explicit MMIO Window (`0xFFFF_EFFF_FFFF_F000`), disjoint from RAM and GOP MMIO.
     let xapic_mmio_virt = if let Some(apic_phys_base) = xapic_phys {
         let lapic_virt = VirtualAddress::new(MMIO_WINDOW_LIMIT - PAGE_SIZE)
@@ -658,7 +646,25 @@ pub(crate) fn initialize(
         io_apic_mmio_virt[index] = Some(virt.as_u64());
     }
 
-    // 6. Audit all page-table invariants (hierarchical W^X, MAXPHYADDR, empty lower half, AND
+    // 6. Map the admitted GOP framebuffer into the disjoint Explicit MMIO Window. A missing,
+    //    refused, or unmappable framebuffer yields `Err(FramebufferError)` and boot continues on
+    //    serial, as on headless servers and `-vga none` QEMU runs.
+    let framebuffer = admitted_framebuffer
+        .and_then(|_| ReservedFramebuffer::validate(info, canonical_slice))
+        .and_then(|reserved| {
+            let mut frame_src = BootstrapFrameSource {
+                allocator: &mut allocator,
+            };
+            MappedFramebuffer::map_into_mmio(
+                reserved,
+                &mut space,
+                direct_map,
+                &mut frame_src,
+                &mut table_mem,
+            )
+        });
+
+    // 7. Audit all page-table invariants (hierarchical W^X, MAXPHYADDR, empty lower half, AND
     //    cross-alias physical-frame permissions & cache consistency) before CR3 switch.
     let leaf_count = space.audit_invariants_with_scratch(&table_mem, true, alias_runs)?;
     let m1b_accounting = allocator.accounting();

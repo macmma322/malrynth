@@ -277,4 +277,69 @@ mod tests {
         assert_eq!(output[2].len, 0x1000);
         assert_eq!(output[2].kind, u32::from(MemoryKind::BootInfo));
     }
+
+    #[test]
+    fn preflight_normalisation_rejects_one_overflowing_non_usable_descriptor() {
+        let good = RawMemoryRegion {
+            start_phys: 0x10_0000,
+            page_count: 16,
+            kind: MemoryKind::Usable,
+        };
+        for (start_phys, page_count, expected) in [
+            (0, u64::MAX, MemoryMapError::ByteLengthOverflow),
+            (
+                u64::MAX - PAGE_SIZE + 1,
+                1,
+                MemoryMapError::RegionEndOverflow,
+            ),
+        ] {
+            let map = [
+                good,
+                RawMemoryRegion {
+                    start_phys,
+                    page_count,
+                    kind: MemoryKind::Reserved,
+                },
+                good,
+            ];
+            let mut output = [EMPTY; 32];
+            // The count check alone accepts this map; only normalisation sees the overflow.
+            assert_eq!(
+                memory_map_fits(map.len(), output.len(), MEMORY_MAP_HEADROOM),
+                Ok(())
+            );
+            assert_eq!(
+                normalise_memory_regions(map, &mut output, 0x1000_0000, 0x1001_0000),
+                Err(expected)
+            );
+        }
+    }
+
+    /// Counts code lines that use `cpuid` as an instruction mnemonic rather than calling a wrapper.
+    fn cpuid_mnemonic_lines(source: &str) -> usize {
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && !line.contains("cpuid("))
+            .filter(|line| {
+                line.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == "cpuid")
+            })
+            .count()
+    }
+
+    #[test]
+    fn cpuid_uses_the_core_intrinsic_not_a_hand_written_template() {
+        // CPU-01: `out(reg)` may be allocated `rbx`, so a template that restores `rbx` can lose
+        // EBX. Windows-ABI host tests never see that allocation, so the source is checked instead.
+        let loader = include_str!("main.rs");
+        let kernel = include_str!("../../../kernel/src/arch/x86_64/mod.rs");
+        assert_eq!(
+            cpuid_mnemonic_lines("\"mov r9, rbx; cpuid; mov ebx, ebx\","),
+            1
+        );
+        assert_eq!(cpuid_mnemonic_lines(loader), 0);
+        // The two NX-check instructions in the `.text.boot` entry stub, which discard EBX.
+        assert_eq!(cpuid_mnemonic_lines(kernel), 2);
+        assert!(loader.contains("__cpuid_count(") && kernel.contains("__cpuid_count("));
+    }
 }

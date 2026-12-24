@@ -229,4 +229,133 @@ git clone -q --depth=1 "file://$SECURITY_REPO" "$TEMP/shallow-scanner"
 assert_scan_incomplete 'history checkout is shallow' \
     env MALRYNTH_SCAN_ROOT="$TEMP/shallow-scanner" "$scanner" --history
 
+# Credential shapes and encodings. Every token is assembled here so none appears literally.
+body='123456789012345678901234567890123456'
+assert_detects() {
+    local label="$1" repo="$TEMP/shape" rc=0
+    rm -rf "$repo"; git init -q "$repo"
+    cat >"$repo/${2:-fixture}"
+    MALRYNTH_SCAN_ROOT="$repo" "$scanner" --worktree >/dev/null 2>&1 || rc=$?
+    [[ "$rc" == 1 ]] || { echo "scanner missed: $label (exit $rc)" >&2; exit 1; }
+}
+printf '%s\n' "$credential" | iconv -f ascii -t utf-16le | assert_detects 'UTF-16 file'
+printf '\0%s\n' "$credential" | assert_detects 'file containing a NUL byte'
+printf 'sk-%s-%s\n' ant "api03-$body" | assert_detects 'sk-ant key'
+printf 'sk-%s-%s\n' proj "$body" | assert_detects 'sk-proj key'
+printf 'AWS_SECRET_%s=x\n' ACCESS_KEY | assert_detects 'upper-case AWS secret variable'
+printf 'gh%s_%s\n' u "$body" | assert_detects 'ghu token'
+printf 'gh%s_%s\n' r "$body" | assert_detects 'ghr token'
+printf 'AS%s%s\n' IA ABCDEFGHIJKLMNOP | assert_detects 'ASIA temporary key id'
+printf 'placeholder\n' | assert_detects '*.key file name' signing.key
+
+# Hooks: pushed history is scanned, and the scanner test seam cannot redirect them.
+HOOK_REPO="$TEMP/hook-repo"
+git init -q --bare "$TEMP/hook-remote"
+git init -q -b main "$HOOK_REPO"
+mkdir -p "$TEMP/empty-scan-root"; git init -q "$TEMP/empty-scan-root"
+mkdir -p "$HOOK_REPO/tools/hooks"
+cp "$ROOT/tools/lib.sh" "$ROOT/tools/scan-secrets" "$HOOK_REPO/tools/"
+cp "$ROOT/tools/hooks/pre-commit" "$ROOT/tools/hooks/pre-push" "$HOOK_REPO/tools/hooks/"
+chmod +x "$HOOK_REPO"/tools/scan-secrets "$HOOK_REPO"/tools/hooks/*
+hook_git() { git -C "$HOOK_REPO" -c user.email=test@example.invalid -c user.name='Malrynth test' "$@"; }
+hook_git add tools
+hook_git commit -q -m baseline
+hook_git remote add origin "$TEMP/hook-remote"
+hook_git config core.hooksPath tools/hooks
+hook_git push -q origin main >/dev/null 2>&1 || { echo 'pre-push refused a clean new main' >&2; exit 1; }
+
+assert_push_refused() {
+    local label="$1" output remote=origin
+    shift
+    if (( $# == 2 )); then remote="$1"; shift; fi
+    if output=$(hook_git push "$remote" "$@" 2>&1); then
+        echo "pre-push accepted $label" >&2; exit 1
+    fi
+    if [[ "$output" != *'potential secret'* || "$output" == *"$credential"* ]]; then
+        printf '%s\n' "$output" >&2
+        echo "pre-push refused $label for an unexpected reason" >&2; exit 1
+    fi
+}
+# Commits below bypass pre-commit on purpose: that is the case pre-push has to catch.
+commit_then_remove() {
+    hook_git checkout -q -b "$1" main
+    printf '%s\n' "$2" >"$HOOK_REPO/$3"
+    hook_git add -f "$3"; hook_git commit -q --no-verify -m add
+    hook_git rm -q "$3"; hook_git commit -q --no-verify -m remove
+}
+commit_then_remove new-branch "$credential" leaked.txt
+assert_push_refused 'a removed secret on a new branch' new-branch
+hook_git checkout -q main
+assert_push_refused 'a removed secret on a branch that is not checked out' new-branch
+MALRYNTH_SCAN_ROOT="$TEMP/empty-scan-root" assert_push_refused 'with MALRYNTH_SCAN_ROOT set' new-branch
+commit_then_remove key-name placeholder signing.key
+if hook_git push -q origin key-name >/dev/null 2>&1; then
+    echo 'pre-push accepted a removed credential file name' >&2; exit 1
+fi
+
+# A remote given as a path with a space is one argument, not extra revisions.
+git init -q --bare "$TEMP/spaced remote"
+assert_push_refused 'a removed secret pushed to a path with a space' "$TEMP/spaced remote" new-branch
+hook_git push -q "$TEMP/spaced remote" main >/dev/null 2>&1 \
+    || { echo 'pre-push refused a clean push to a path with a space' >&2; exit 1; }
+
+hook_git checkout -q -b clean main
+printf 'clean\n' >"$HOOK_REPO/clean.txt"; hook_git add clean.txt; hook_git commit -q -m clean
+hook_git push -q origin clean >/dev/null 2>&1 || { echo 'pre-push refused a clean new branch' >&2; exit 1; }
+# Existing remote ref: only the commits above the remote tip are new.
+printf '%s\n' "$credential" >"$HOOK_REPO/later.txt"; hook_git add later.txt; hook_git commit -q --no-verify -m add
+hook_git rm -q later.txt; hook_git commit -q --no-verify -m remove
+assert_push_refused 'a removed secret on an existing branch' clean
+
+printf '%s\n' "$credential" >"$HOOK_REPO/staged.txt"; hook_git add staged.txt
+if (cd "$HOOK_REPO" && MALRYNTH_SCAN_ROOT="$TEMP/empty-scan-root" tools/hooks/pre-commit >/dev/null 2>&1); then
+    echo 'pre-commit followed MALRYNTH_SCAN_ROOT away from its repository' >&2; exit 1
+fi
+
+# Boot gates must fail when the runner never wrote a log, whatever an earlier run left behind.
+GATE="$TEMP/gate"
+mkdir -p "$GATE/tools" "$GATE/build" "$GATE/bin" "$GATE/esp/malrynth" "$GATE/esp/EFI/BOOT" \
+    "$GATE/target/x86_64-unknown-none/release"
+cp "$ROOT/tools/lib.sh" "$ROOT/tools/check-panic-path" "$ROOT/tools/check-fault-path" "$GATE/tools/"
+stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$GATE/$1"; chmod +x "$GATE/$1"; }
+stub bin/cargo 'exit 0'
+stub bin/python3 'exit 0'
+stub tools/build 'exit 0'
+stub tools/symbolize 'echo frame+0x1'
+stub tools/run-qemu 'exit 1'
+: >"$GATE/target/x86_64-unknown-none/release/malrynth-kernel"
+: >"$GATE/esp/EFI/BOOT/BOOTX64.EFI"
+stale_log() {
+    printf '%s\n' 'KERNEL PANIC' '  at a.rs:1:1' 'panic-test: this panic is intentional' \
+        'backtrace:' '  #0 0x0000000000000001' '  #1 0x0000000000000002' \
+        MALRYNTH_M1A_MEMORY_OK MALRYNTH_M1B_VMEM_OK MALRYNTH_M1C_EXCEPTIONS_OK \
+        MALRYNTH_M1D_LOCAL_TIMER_OK MALRYNTH_M1D_IOAPIC_OK MALRYNTH_M1E_MADT_OK \
+        MALRYNTH_M0_BOOT_FAIL >"$GATE/build/serial.log"
+}
+for gate in check-panic-path check-fault-path; do
+    stale_log
+    if output=$(CARGO_TARGET_DIR="$GATE/target" PATH="$GATE/bin:$PATH" "$GATE/tools/$gate" 2>&1); then
+        echo "$gate passed although the runner wrote no log" >&2; exit 1
+    fi
+    if [[ "$output" != *'did not produce a serial log'* ]]; then
+        printf '%s\n' "$output" >&2
+        echo "$gate failed for an unexpected reason" >&2; exit 1
+    fi
+done
+
+# A double-fault handler runs strictly below the IST1 stack top.
+if python3 -c 'import re' >/dev/null 2>&1; then
+    stub tools/run-qemu 'while (( $# )); do [[ "$1" == --serial-log ]] && log="$2"; shift; done
+printf "handler_rsp: %s\nerror_code: 0x0\n" "$STUB_RSP" >"$log"; exit 1'
+    ist_output() {
+        CARGO_TARGET_DIR="$GATE/target" STUB_RSP="$1" "$GATE/tools/check-fault-path" 2>&1 || true
+    }
+    # cargo stays stubbed; python3 must be the real one here.
+    rm "$GATE/bin/python3"
+    [[ "$(PATH="$GATE/bin:$PATH" ist_output 0xffffe0000001c000)" == *'did not execute on IST1'* ]] \
+        || { echo 'check-fault-path accepted handler_rsp at the stack top' >&2; exit 1; }
+    [[ "$(PATH="$GATE/bin:$PATH" ist_output 0xffffe0000001bff8)" == *'IST1 handler_rsp and error_code=0 verified'* ]] \
+        || { echo 'check-fault-path rejected handler_rsp below the stack top' >&2; exit 1; }
+fi
+
 echo 'engineering tool regressions passed'

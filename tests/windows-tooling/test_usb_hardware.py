@@ -21,13 +21,13 @@ from malrynth_tooling.usb import create_mock_image, plan_usb_image, verify_mock_
 
 
 def _make_minimal_pe_loader() -> bytes:
-    buf = bytearray(256)
+    buf = bytearray(512)
     buf[0:2] = b"MZ"
     struct.pack_into("<I", buf, 0x3C, 0x80)
     buf[0x80:0x84] = b"PE\x00\x00"
     coff = 0x84
     struct.pack_into("<HH", buf, coff, 0x8664, 1)
-    struct.pack_into("<H", buf, coff + 16, 72)
+    struct.pack_into("<H", buf, coff + 16, 112)  # complete PE32+ header, no directories
     opt = coff + 20
     struct.pack_into("<H", buf, opt, 0x20B)
     struct.pack_into("<H", buf, opt + 68, 10)

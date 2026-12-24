@@ -31,7 +31,14 @@ tar -C "${MALRYNTH_ROOT}" \
     -cf - . | tar -C "${ALT}" -xf -
 
 info "building at alternate path"
-(cd "${ALT}" && ./tools/build >/dev/null)
+# lib.sh exports CARGO_TARGET_DIR; inherited, the alternate build would reuse the primary
+# artifacts instead of compiling.
+ALT_TARGET="${ALT}/target"
+[[ "${ALT_TARGET}" != "${CARGO_TARGET_DIR}" ]] \
+    || die "alternate and primary builds share a target directory: ${ALT_TARGET}"
+# The same holds for cargo's separate build directory, which holds the intermediates.
+(cd "${ALT}" && CARGO_TARGET_DIR="${ALT_TARGET}" CARGO_BUILD_BUILD_DIR="${ALT_TARGET}" \
+    ./tools/build >/dev/null)
 
 status=0
 for rel in "malrynth/kernel.elf" "EFI/BOOT/BOOTX64.EFI"; do
