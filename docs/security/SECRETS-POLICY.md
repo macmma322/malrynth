@@ -29,8 +29,8 @@ backstop.
    result recorded in `docs/operations/github-ownership.md`.
 4. **`tools/hooks/pre-push`** scans what each pushed ref adds to the remote, including content
    that a later commit removed, and refuses the push on a hit.
-5. **CI** re-runs the scan (working tree plus the pushed or pull-request commit range) on
-   pushes to `main`, on pull requests that target `main`, and on manual runs. A push to any
+5. **CI** re-runs the scan (working tree only; scanning the pushed or pull-request commit
+   range is not in the workflows yet) on pushes to `main`, on pull requests that target `main`, and on manual runs. A push to any
    other branch triggers no CI, so there the pre-push hook is the only check.
 
 Limits: every local control is bypassable with `--no-verify`; commit and tag messages are not

@@ -80,8 +80,8 @@ Because the platform provides nothing, enforcement is local and in CI:
 3. **`tools/scan-secrets`** — pattern scan with a `--history` mode that walks **every blob in
    every commit**, and a `--range` mode for a set of commits. Commit and tag messages are not
    scanned.
-4. **CI** re-runs the secret scan (working tree plus the pushed or pull-request commit range)
-   and the full verification suite on pushes to `main`, on pull requests that target `main`,
+4. **CI** re-runs the secret scan (working tree only; scanning the pushed or pull-request
+   commit range is not in the workflows yet) and the full verification suite on pushes to `main`, on pull requests that target `main`,
    and on manual runs. A push to any other branch triggers no CI.
 5. **Hooks are versioned** via `core.hooksPath = tools/hooks`, so they arrive with a clone
    instead of living untracked in `.git/hooks`.
